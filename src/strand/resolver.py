@@ -31,6 +31,7 @@ from strand.stopwords import FUNCTION_WORDS, is_stop_word
 
 MAX_HOPS_LIMIT = 2
 MIN_TOKEN_LENGTH = 3  # shortest whole-word token allowed in the token-overlap fallback
+MODEL_TOKEN_LENGTH = 2  # shorter limit for letter+digit model tokens ("k2", "q1") in that fallback
 _HEADER = "## Strand Memory"
 ESTABLISHED_CONFIDENCE = 0.8  # facts at or above this are presented as established
 MIN_EFFECTIVE_PRIORITY = DECAY_PRIORITY_FLOOR  # with decay enabled, candidates below this are pruned
@@ -198,6 +199,11 @@ def _first_match(haystack: str, term: str) -> int:
             return i
         start = i + 1
     return -1
+
+
+def _fold(text: str) -> str:
+    """Casefold and collapse every whitespace run (NBSP, tabs, newlines) to one space (OBS-RES-001)."""
+    return " ".join(text.casefold().split())
 
 
 def _aliases(raw_metadata: str | None) -> list[str]:
@@ -386,10 +392,19 @@ class _Snapshot:
     public: tuple[_Indexed, ...]
 
 
+def _is_usable_token(token: str) -> bool:
+    """Token-overlap eligibility: 3+ chars, or a 2-char letter+digit model token like "k2"."""
+    if len(token) < MODEL_TOKEN_LENGTH or is_stop_word(token) or token in FUNCTION_WORDS:
+        return False
+    if len(token) >= MIN_TOKEN_LENGTH:
+        return True
+    return any(c.isalpha() for c in token) and any(c.isdigit() for c in token)
+
+
 def _index_row(row) -> _Indexed:
     names = (row["name"], *_aliases(row["metadata"]))
     terms = tuple(
-        t.strip().casefold()
+        _fold(t)
         for t in names
         if not (row["archetype"] == "concept" and len(t.split()) == 1 and is_stop_word(t))
         and t.strip()
@@ -398,7 +413,7 @@ def _index_row(row) -> _Indexed:
     for term in names:
         for w in term.split():
             token = w.casefold().strip(" \t\n.,;:!?\"'()[]{}")
-            if len(token) >= MIN_TOKEN_LENGTH and not is_stop_word(token) and token not in FUNCTION_WORDS:
+            if _is_usable_token(token):
                 tokens.append(token)
     return _Indexed(row, _entity_from_row(row), terms, tuple(dict.fromkeys(tokens)))
 
@@ -411,14 +426,19 @@ def _build_snapshot(key, rows, private_ids: frozenset[int]) -> _Snapshot:
 
 def _lexical_hits(
     haystack: str, entries: Iterable[_Indexed]
-) -> tuple[list[tuple[int, int, Entity]], list[tuple[int, int, Entity]]]:
-    """Exact (name/alias substring) and token-overlap hits as (first position, id, entity)."""
+) -> tuple[list[tuple[int, int, Entity]], list[tuple[int, int, Entity]], set[int]]:
+    """Exact (name/alias) and token-overlap hits as (first position, id, entity), plus the ids with a
+    strong match: an exact multi-word phrase or 2+ distinct matched terms/tokens (OBS-RES-001:
+    "Keychron K2 Pro" is far more specific than a lone "Pro")."""
     hits: list[tuple[int, int, Entity]] = []
     token_hits: list[tuple[int, int, Entity]] = []
+    phrase_ids: set[int] = set()
     for item in entries:
-        positions = [p for t in item.terms if (p := _first_match(haystack, t)) >= 0]
-        if positions:
-            hits.append((min(positions), item.entity.id, item.entity))
+        found = [(p, t) for t in item.terms if (p := _first_match(haystack, t)) >= 0]
+        if found:
+            hits.append((min(p for p, _ in found), item.entity.id, item.entity))
+            if len(found) >= 2 or any(" " in t for _, t in found):
+                phrase_ids.add(item.entity.id)
     exact_ids = {h[1] for h in hits}
     for item in entries:
         if item.entity.id in exact_ids:
@@ -430,7 +450,9 @@ def _lexical_hits(
         ]
         if positions:
             token_hits.append((min(positions), item.entity.id, item.entity))
-    return hits, token_hits
+            if len(positions) >= 2:
+                phrase_ids.add(item.entity.id)
+    return hits, token_hits, phrase_ids
 
 
 class ContextResolver:
@@ -539,25 +561,27 @@ class ContextResolver:
         also leads with the operator's active owned and previously owned `vehicle` entities.
         """
         cap = self.max_entities if limit is None else limit
-        haystack = query.casefold()
-        if not haystack.strip():
+        haystack = _fold(query)
+        if not haystack:
             return []
         snap = await self._entity_snapshot()
         entries = snap.entries if allow_private else snap.public
         rows = [e.row for e in entries]
 
         collection = await self._operator_vehicles(haystack, rows) if _is_collection_query(haystack) else []
-        hits, token_hits = await asyncio.to_thread(_lexical_hits, haystack, entries)
-        # Rank: higher confidence first (user facts beat model-inferred noise), then exact
-        # before token matches, then first mention in the query, then id.
+        hits, token_hits, phrase_ids = await asyncio.to_thread(_lexical_hits, haystack, entries)
+        # Rank: strong hits first (OBS-RES-001: exact multi-word phrase or 2+ overlapping tokens, so a 0.60
+        # model_inferred "Keychron K2 Pro" is not crowded out by single-token noise under the cap), then higher confidence (user
+        # facts beat model-inferred noise), then exact before token matches, first mention, id.
         ranked = [(0, *h) for h in hits] + [(1, *h) for h in token_hits]
+        tier = lambda r: 0 if r[3].id in phrase_ids else 1  # noqa: E731
         if self.decay_enabled:
             now = self._clock()
             prio = {r[3].id: self._priority(r[3], now) for r in ranked}
             ranked = [r for r in ranked if prio[r[3].id] >= MIN_EFFECTIVE_PRIORITY]
-            ranked.sort(key=lambda r: (-prio[r[3].id], r[0], r[1], r[2]))
+            ranked.sort(key=lambda r: (tier(r), -prio[r[3].id], r[0], r[1], r[2]))
         else:
-            ranked.sort(key=lambda r: (-r[3].confidence, r[0], r[1], r[2]))
+            ranked.sort(key=lambda r: (tier(r), -r[3].confidence, r[0], r[1], r[2]))
         matched = [entity for *_, entity in ranked]
         collected = {e.id for e in collection}
         matched = (collection + [e for e in matched if e.id not in collected])[:cap]

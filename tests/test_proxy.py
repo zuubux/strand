@@ -777,3 +777,54 @@ def test_probe_internal_error_does_not_leak(tmp_path):
     response = run(scenario())
     assert response.status_code == 500
     assert "sqlite" not in response.text and "secret_tbl" not in response.text
+
+
+# --- OBS-RES-001: multi-word / alphanumeric names through POST /v1/memory/probe -----------------
+
+
+async def _keychron_seed(db, private: bool = False):
+    meta = {"private": True} if private else None
+    k2 = await db.upsert_entity("Keychron K2 Pro", "system", "Keyboard", meta, origin="model_inferred", confidence=0.6)
+    q1 = await db.upsert_entity("Keychron Q1 Max", "system", "Keyboard", meta, origin="model_inferred", confidence=0.6)
+    nic = await db.upsert_entity("Nic", "person", "Operator")
+    await db.upsert_edge(nic, k2, "considers", origin="model_inferred", confidence=0.6)
+    await db.upsert_edge(nic, q1, "recommends", origin="model_inferred", confidence=0.6)
+    for noise in ("Pro Audio", "Pro Tools", "Pro Mode", "Pro Gear", "Max Power"):
+        await db.upsert_entity(noise, "concept", "noise")
+
+
+def test_probe_endpoint_resolves_keychron_names_standalone_and_in_sentences(tmp_path):
+    queries = (
+        "Keychron K2 Pro",
+        "Firmware update fixes Bluetooth wake latency on the Keychron K2 Pro.",
+        "Keychron just released a new QMK/VIA firmware update fixing Bluetooth wake latency on the Q1 Max and K2 Pro.",
+    )
+
+    async def scenario():
+        async with _probe_client(tmp_path) as (client, seen, db, _):
+            await _keychron_seed(db)
+            return [(await client.post("/v1/memory/probe", json={"query": q})).json() for q in queries], seen
+
+    (standalone, firmware, both), seen = run(scenario())
+    assert standalone["matches"][0]["name"] == "Keychron K2 Pro"
+    assert standalone["matches"][0]["edges"] == [
+        {"relation": "considers", "source": "Nic", "weight": 1.0, "confidence": 0.6}
+    ]
+    assert firmware["matches"][0]["name"] == "Keychron K2 Pro"
+    names = [m["name"] for m in both["matches"]]
+    assert names[:2] == ["Keychron K2 Pro", "Keychron Q1 Max"] and both["count"] == len(names)
+    assert seen == []
+
+
+def test_probe_endpoint_keeps_private_keychron_hidden_unless_allowed(tmp_path):
+    async def scenario():
+        async with _probe_client(tmp_path) as (client, _, db, _):
+            await _keychron_seed(db, private=True)
+            body = {"query": "Firmware update fixes Bluetooth wake latency on the Keychron K2 Pro."}
+            default = await client.post("/v1/memory/probe", json=body)
+            allowed = await client.post("/v1/memory/probe", json=body, headers={"X-Strand-Allow-Private": "true"})
+            return default.json(), allowed.json()
+
+    default, allowed = run(scenario())
+    assert not any("Keychron" in m["name"] for m in default["matches"])
+    assert allowed["matches"][0]["name"] == "Keychron K2 Pro"

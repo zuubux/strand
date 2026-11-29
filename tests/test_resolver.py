@@ -1,6 +1,7 @@
 """Invariant Bedrock & dynamic persona precedence (OBS-POL-005 Phase 1, offline)."""
 
 import asyncio
+from datetime import UTC, datetime
 
 from strand.common import BEDROCK_INVARIANT
 from strand.db import DatabaseManager
@@ -347,3 +348,119 @@ def test_host_temporal_context_uses_local_timezone_format(monkeypatch):
     monkeypatch.undo()  # real clock, no frozen fixture
     line = resolver._host_temporal_context()
     assert re.fullmatch(r"\[Host Temporal Context: \w+, \w+ \d{2}, \d{4} \d{2}:\d{2}:\d{2} [^\]]+\]", line)
+
+
+# --- OBS-RES-001: multi-word / alphanumeric entity names in natural sentences --------------------
+
+KEYCHRON_QUERIES = (
+    "Keychron K2 Pro",
+    "Firmware update fixes Bluetooth wake latency on the Keychron K2 Pro.",
+    "Keychron just released a new QMK/VIA firmware update fixing Bluetooth wake latency on the Q1 Max and K2 Pro.",
+)
+
+
+async def _seed_keychron(db, *, private: bool = False, aliases: bool = True, noise: bool = False):
+    meta_k2 = {"aliases": ["Keychron", "K2", "Pro"]} if aliases else {}
+    meta_q1 = {"aliases": ["Keychron", "Q1", "Max"]} if aliases else {}
+    if private:
+        meta_k2["private"] = True
+        meta_q1["private"] = True
+    k2 = await db.upsert_entity("Keychron K2 Pro", "system", "Keyboard", meta_k2 or None, origin="model_inferred", confidence=0.6)
+    q1 = await db.upsert_entity("Keychron Q1 Max", "system", "Keyboard", meta_q1 or None, origin="model_inferred", confidence=0.6)
+    nic = await db.upsert_entity("Nic", "person", "Operator")
+    await db.upsert_edge(nic, k2, "considers", origin="model_inferred", confidence=0.6)
+    await db.upsert_edge(nic, q1, "recommends", origin="model_inferred", confidence=0.6)
+    if noise:  # higher-confidence single-token neighbours that used to fill the cap first
+        for name in ("Pro Audio", "Pro Tools", "Pro Mode", "Pro Gear", "Max Power"):
+            await db.upsert_entity(name, "concept", "noise")
+    return k2, q1
+
+
+def test_model_token_helper_admits_two_char_alphanumerics_only():
+    from strand.resolver import _is_usable_token
+
+    assert all(_is_usable_token(t) for t in ("k2", "q1", "v1", "keychron", "pro"))
+    assert not any(_is_usable_token(t) for t in ("of", "on", "a", "42", "1", "to", "the"))
+
+
+def test_keychron_names_resolve_standalone_and_in_sentences_with_and_without_aliases(tmp_path):
+    async def scenario():
+        out = []
+        async with DatabaseManager(tmp_path / "m.db") as db:
+            await _seed_keychron(db, noise=True)
+            for decay in (False, True):
+                resolver = ContextResolver(
+                    db, decay_enabled=decay, max_entities=5, clock=lambda: datetime.now(UTC)  # rows are created "now"
+                )
+                for q in KEYCHRON_QUERIES:
+                    out.append((q, [e.name for e in await resolver.match_entities(q)]))
+        return out
+
+    for q, names in run(scenario()):
+        assert "Keychron K2 Pro" in names, q
+        if "Q1 Max" in q:
+            assert "Keychron Q1 Max" in names, q
+
+
+def test_keychron_both_entities_resolve_from_both_sentences_without_aliases(tmp_path):
+    async def scenario():
+        async with DatabaseManager(tmp_path / "m.db") as db:
+            await _seed_keychron(db, aliases=False, noise=True)
+            resolver = ContextResolver(db, max_entities=5)
+            return (
+                [e.name for e in await resolver.match_entities(KEYCHRON_QUERIES[1])],
+                [e.name for e in await resolver.match_entities(KEYCHRON_QUERIES[2])],
+            )
+
+    first, second = run(scenario())
+    assert first[0] == "Keychron K2 Pro"
+    assert second[:2] == ["Keychron K2 Pro", "Keychron Q1 Max"]
+
+
+def test_keychron_probe_returns_matches_and_edges(tmp_path):
+    async def scenario():
+        async with DatabaseManager(tmp_path / "m.db") as db:
+            await _seed_keychron(db, noise=True)
+            resolver = ContextResolver(db, max_entities=5)
+            return [await resolver.probe(q, 5) for q in KEYCHRON_QUERIES]
+
+    standalone, firmware, both = run(scenario())
+    assert standalone[0]["name"] == "Keychron K2 Pro" and standalone[0]["confidence"] == 0.6
+    assert standalone[0]["edges"][0]["relation"] == "considers" and standalone[0]["edges"][0]["source"] == "Nic"
+    assert firmware[0]["name"] == "Keychron K2 Pro"
+    by_name = {m["name"]: m for m in both}
+    assert {"Keychron K2 Pro", "Keychron Q1 Max"} <= set(by_name)
+    assert by_name["Keychron Q1 Max"]["edges"][0]["relation"] == "recommends"
+    assert by_name["Keychron Q1 Max"]["score"] == 0.6
+
+
+def test_keychron_resolve_injects_both_entities_and_edges(tmp_path):
+    async def scenario():
+        async with DatabaseManager(tmp_path / "m.db") as db:
+            await _seed_keychron(db, noise=True)
+            resolver = ContextResolver(db, max_entities=5)
+            return await resolver.resolve(KEYCHRON_QUERIES[2], "s1"), await resolver.resolve(KEYCHRON_QUERIES[1], "s2")
+
+    both, one = run(scenario())
+    assert "- Keychron K2 Pro (system): Keyboard [inferred, confidence: 0.60]" in both
+    assert "- Keychron Q1 Max (system): Keyboard [inferred, confidence: 0.60]" in both
+    assert "Nic -considers-> Keychron K2 Pro" in both and "Nic -recommends-> Keychron Q1 Max" in both
+    assert "Keychron K2 Pro (system)" in one
+
+
+def test_private_multiword_alphanumeric_entity_stays_hidden_by_default(tmp_path):
+    async def scenario():
+        async with DatabaseManager(tmp_path / "m.db") as db:
+            await _seed_keychron(db, private=True, noise=True)
+            resolver = ContextResolver(db, max_entities=5)
+            hidden, shown = [], []
+            for q in KEYCHRON_QUERIES:
+                hidden.append([e.name for e in await resolver.match_entities(q)])
+                hidden.append([m["name"] for m in await resolver.probe(q)])
+                shown.append([e.name for e in await resolver.match_entities(q, allow_private=True)])
+            return hidden, shown, await resolver.resolve(KEYCHRON_QUERIES[2], "s")
+
+    hidden, shown, context = run(scenario())
+    assert all(not any("Keychron" in n for n in names) for names in hidden)
+    assert all("Keychron K2 Pro" in names for names in shown)
+    assert "Keychron" not in context
