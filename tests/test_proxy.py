@@ -31,6 +31,7 @@ async def proxy_client(db_path, upstream_handler, **config_kwargs):
         await db.upsert_entity("Marcus", "person", "Staff engineer")
         resolver = ContextResolver(db, SessionLedger())
         config_kwargs.setdefault("upstream_url", "http://upstream.test/v1")
+        config_kwargs.setdefault("model_default", "test-model")  # OBS-API-002: many tests omit "model"
         config = Config(upstream_api_key="sk-test", **config_kwargs)
         app = create_app(config, resolver, upstream)
         transport = httpx.ASGITransport(app=app)
@@ -277,7 +278,7 @@ def test_fresh_session_has_no_onboarding_directive(tmp_path):
         seen: list[httpx.Request] = []
         upstream = httpx.AsyncClient(transport=httpx.MockTransport(lambda r: (seen.append(r), ok_json(r))[1]))
         async with DatabaseManager(tmp_path / "m.db") as db:
-            app = create_app(Config(upstream_url="http://upstream.test/v1"), ContextResolver(db, SessionLedger()), upstream)
+            app = create_app(Config(model_default="test-model", upstream_url="http://upstream.test/v1"), ContextResolver(db, SessionLedger()), upstream)
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://strand") as client:
                 await _post_chat(client, "hello there", {"X-Strand-Mode": "onboarding"})
                 await asyncio.gather(*app.state.background_tasks)
@@ -332,7 +333,7 @@ def test_model_b_operator_folds_generic_user(tmp_path, monkeypatch):
             await db.upsert_edge(generic, rule, "demands")
             engine = DistillationEngine(db, extractor=LLMExtractor("http://slm.test/v1", "tiny", client=slm))
             app = create_app(
-                Config(upstream_url="http://upstream.test/v1"), ContextResolver(db, SessionLedger()), upstream, engine
+                Config(model_default="test-model", upstream_url="http://upstream.test/v1"), ContextResolver(db, SessionLedger()), upstream, engine
             )
             history = [
                 {"role": "user", "content": "hello there"},
@@ -477,7 +478,7 @@ def test_config_file_toggles_apply_to_subsequent_requests(tmp_path):
         upstream = httpx.AsyncClient(transport=httpx.MockTransport(handler))
         async with DatabaseManager(tmp_path / "m.db") as db:
             resolver = ContextResolver(db, SessionLedger())
-            config = Config(upstream_api_key="sk-test", upstream_url=GEMINI_URL)
+            config = Config(upstream_api_key="sk-test", upstream_url=GEMINI_URL, model_default="test-model")
             app = create_app(config, resolver, upstream, config_path=cfg_path)
             transport = httpx.ASGITransport(app=app)
             async with httpx.AsyncClient(transport=transport, base_url="http://strand") as client:
@@ -524,7 +525,7 @@ async def _distill_probe(tmp_path, headers, stream=False, query="Call me Alice, 
         await db.upsert_entity("Marcus", "person", "Staff engineer")
         await db.upsert_entity("Vault", "project", "Secret plans", {"private": True})
         engine = DistillationEngine(db, extractor=LLMExtractor("http://slm.test/v1", "tiny", client=slm))
-        app = create_app(Config(upstream_url="http://upstream.test/v1"), ContextResolver(db, SessionLedger()), upstream, engine)
+        app = create_app(Config(model_default="test-model", upstream_url="http://upstream.test/v1"), ContextResolver(db, SessionLedger()), upstream, engine)
         body = {"messages": [{"role": "user", "content": query}], "session_id": "s"}
         if stream:
             body["stream"] = True
@@ -584,3 +585,195 @@ def test_distill_default_and_true_still_distill(tmp_path, monkeypatch):
         (tmp_path / name).mkdir()
         _, slm_calls, episodes, names = _distill_run(tmp_path / name, monkeypatch, headers)
         assert len(slm_calls) == 1 and episodes >= 1 and "Alice" in names
+
+
+# --- OBS-API-002: default model fallback -------------------------------------------------------
+
+
+def _chat_models(tmp_path, bodies, **config_kwargs):
+    async def scenario():
+        async with proxy_client(tmp_path / "m.db", ok_json, **config_kwargs) as (client, seen):
+            responses = [await client.post("/v1/chat/completions", json=b) for b in bodies]
+            return responses, seen
+
+    return run(scenario())
+
+
+def test_missing_or_default_model_uses_config_model_default(tmp_path):
+    msgs = [{"role": "user", "content": "hello"}]
+    bodies = [
+        {"messages": msgs},
+        {"model": None, "messages": msgs},
+        {"model": "  ", "messages": msgs},
+        {"model": " Default ", "messages": msgs},
+        {"model": "explicit", "messages": msgs},
+    ]
+    responses, seen = _chat_models(tmp_path, bodies, model_default="  gpt-local  ")
+    assert [r.status_code for r in responses] == [200] * 5
+    assert [body_of(r)["model"] for r in seen] == ["gpt-local"] * 4 + ["explicit"]
+
+
+def test_missing_model_without_model_default_returns_400_locally(tmp_path):
+    msgs = [{"role": "user", "content": "hello"}]
+    responses, seen = _chat_models(
+        tmp_path, [{"messages": msgs}, {"model": "default", "messages": msgs}], model_default="  "
+    )
+    assert [r.status_code for r in responses] == [400, 400]
+    assert "model" in responses[0].json()["error"]["message"]
+    assert seen == []
+
+
+# --- OBS-API-003: POST /v1/memory/probe --------------------------------------------------------
+
+
+async def _probe_seed(db):
+    atlas = await db.upsert_entity("Atlas", "project", "Routing engine")
+    marcus = await db.upsert_entity("Marcus", "person", "Staff engineer")
+    vault = await db.upsert_entity("Vault", "project", "Secret plans", {"private": True})
+    await db.upsert_edge(marcus, atlas, "leads")
+    await db.upsert_edge(vault, atlas, "feeds")
+    return atlas, marcus, vault
+
+
+@asynccontextmanager
+async def _probe_client(tmp_path, **config_kwargs):
+    seen: list[httpx.Request] = []
+
+    def handler(request):
+        seen.append(request)
+        return ok_json(request)
+
+    upstream = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    async with DatabaseManager(tmp_path / "p.db") as db:
+        await _probe_seed(db)
+        resolver = ContextResolver(db, SessionLedger())
+        app = create_app(Config(model_default="test-model", upstream_url="http://upstream.test/v1", **config_kwargs), resolver, upstream)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://strand") as client:
+            try:
+                yield client, seen, db, resolver
+            finally:
+                await upstream.aclose()
+
+
+def test_probe_returns_matches_scores_and_edges_without_upstream(tmp_path):
+    async def scenario():
+        async with _probe_client(tmp_path) as (client, seen, _, _):
+            return await client.post("/v1/memory/probe", json={"query": "What does Marcus do on Atlas?"}), seen
+
+    response, seen = run(scenario())
+    assert response.status_code == 200
+    data = response.json()
+    assert data["count"] == len(data["matches"]) == 2
+    by_name = {m["name"]: m for m in data["matches"]}
+    marcus = by_name["Marcus"]
+    assert {"id", "archetype", "summary", "confidence", "score", "edges"} <= set(marcus)
+    assert marcus["archetype"] == "person" and marcus["score"] > 0
+    assert marcus["edges"] == [{"relation": "leads", "target": "Atlas", "weight": 1.0, "confidence": 1.0}]
+    assert by_name["Atlas"]["edges"] == [{"relation": "leads", "source": "Marcus", "weight": 1.0, "confidence": 1.0}]
+    assert seen == []
+
+
+def test_probe_limit_is_clamped(tmp_path):
+    async def scenario():
+        async with _probe_client(tmp_path) as (client, _, _, _):
+            body = {"query": "Marcus and Atlas"}
+            one = await client.post("/v1/memory/probe", json={**body, "limit": 0})
+            many = await client.post("/v1/memory/probe", json={**body, "limit": 999})
+            bad = await client.post("/v1/memory/probe", json={**body, "limit": "x"})
+            return one, many, bad
+
+    one, many, bad = run(scenario())
+    assert one.json()["count"] == 1 and many.json()["count"] == 2 and bad.status_code == 400
+
+
+def test_probe_private_excluded_unless_opted_in(tmp_path):
+    async def scenario():
+        async with _probe_client(tmp_path) as (client, _, _, _):
+            body = {"query": "Vault and Atlas"}
+            default = await client.post("/v1/memory/probe", json=body)
+            falsy = await client.post("/v1/memory/probe", json=body, headers={"X-Strand-Allow-Private": "1"})
+            allowed = await client.post("/v1/memory/probe", json=body, headers={"X-Strand-Allow-Private": " TRUE "})
+            return default, falsy, allowed
+
+    default, falsy, allowed = run(scenario())
+    for response in (default, falsy):
+        text = json.dumps(response.json())
+        assert "Vault" not in text and "Secret plans" not in text and "feeds" not in text
+    names = {m["name"]: m for m in allowed.json()["matches"]}
+    assert "Vault" in names and names["Vault"]["edges"][0]["relation"] == "feeds"
+    assert all(e["relation"] != "feeds" for e in default.json()["matches"][0]["edges"])
+
+
+def test_probe_is_read_only_for_ledger_and_access_counts(tmp_path):
+    async def counts(db):
+        async with db.conn.execute("SELECT SUM(access_count), COUNT(last_accessed_at) FROM entities") as cur:
+            ents = tuple(await cur.fetchone())
+        async with db.conn.execute("SELECT SUM(access_count), COUNT(last_accessed_at) FROM edges") as cur:
+            return ents, tuple(await cur.fetchone())
+
+    async def scenario():
+        async with _probe_client(tmp_path) as (client, seen, db, resolver):
+            before = await counts(db)
+            for _ in range(3):
+                assert (await client.post("/v1/memory/probe", json={"query": "Marcus Atlas"})).status_code == 200
+            after = await counts(db)
+            assert before == after and before[0][0] == 0
+            assert resolver.ledger.replay_context("default", "") == []
+            chat = await client.post(
+                "/v1/chat/completions",
+                json={"model": "m", "messages": [{"role": "user", "content": "Tell me about Marcus"}]},
+            )
+            assert chat.status_code == 200
+            return seen
+
+    (request,) = run(scenario())
+    system = body_of(request)["messages"][0]
+    assert system["role"] == "system" and "Marcus (person): Staff engineer" in system["content"]
+
+
+def test_probe_rejects_bad_requests(tmp_path):
+    async def scenario():
+        async with _probe_client(tmp_path) as (client, seen, _, _):
+            js = {"Content-Type": "application/json"}
+            results = {
+                "415": await client.post("/v1/memory/probe", content=b'{"query":"Marcus"}', headers={"Content-Type": "text/plain"}),
+                "missing": await client.post("/v1/memory/probe", json={}),
+                "blank": await client.post("/v1/memory/probe", json={"query": "   "}),
+                "nonstring": await client.post("/v1/memory/probe", json={"query": 5}),
+                "list": await client.post("/v1/memory/probe", json=[1]),
+                "badjson": await client.post("/v1/memory/probe", content=b"{nope", headers=js),
+                "big": await client.post("/v1/memory/probe", json={"query": "x" * (64 * 1024 + 1)}),
+            }
+            return results, seen
+
+    results, seen = run(scenario())
+    codes = {k: r.status_code for k, r in results.items()}
+    assert codes == {"415": 415, "missing": 400, "blank": 400, "nonstring": 400, "list": 400, "badjson": 400, "big": 413}
+    assert seen == []
+
+
+def test_probe_enforces_api_key(tmp_path):
+    async def scenario():
+        async with _probe_client(tmp_path, api_key="secret") as (client, _, _, _):
+            body = {"query": "Marcus"}
+            none = await client.post("/v1/memory/probe", json=body)
+            wrong = await client.post("/v1/memory/probe", json=body, headers={"Authorization": "Bearer nope"})
+            good = await client.post("/v1/memory/probe", json=body, headers={"Authorization": "Bearer secret"})
+            return none, wrong, good
+
+    none, wrong, good = run(scenario())
+    assert (none.status_code, wrong.status_code, good.status_code) == (401, 401, 200)
+
+
+def test_probe_internal_error_does_not_leak(tmp_path):
+    async def scenario():
+        async with _probe_client(tmp_path) as (client, _, _, resolver):
+            async def boom(*_a, **_k):
+                raise RuntimeError("sqlite3.OperationalError: no such table secret_tbl")
+
+            resolver.probe = boom
+            return await client.post("/v1/memory/probe", json={"query": "Marcus"})
+
+    response = run(scenario())
+    assert response.status_code == 500
+    assert "sqlite" not in response.text and "secret_tbl" not in response.text

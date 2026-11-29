@@ -124,7 +124,7 @@ def test_proxy_executes_web_search_tool_call_and_never_persists(tmp_path, monkey
         upstream = httpx.AsyncClient(transport=httpx.MockTransport(responder))
         db_path = tmp_path / "m.db"
         async with DatabaseManager(db_path) as db:
-            config = Config(upstream_url="http://upstream.test/v1", upstream_api_key="sk-test", web_search_enabled=True)
+            config = Config(model_default="test-model", upstream_url="http://upstream.test/v1", upstream_api_key="sk-test", web_search_enabled=True)
             app = create_app(config, ContextResolver(db, SessionLedger()), upstream)
             transport = httpx.ASGITransport(app=app)
             async with httpx.AsyncClient(transport=transport, base_url="http://strand") as client:

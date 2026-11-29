@@ -31,6 +31,9 @@ DEFAULT_SESSION_ID = "default"
 _UPSTREAM_TIMEOUT = httpx.Timeout(300.0, connect=10.0)
 MAX_CONCURRENT_DISTILLATIONS = 4
 MAX_REQUEST_BYTES = 10 * 1024 * 1024  # POST /v1/chat/completions body cap (HTTP 413 beyond this)
+MAX_PROBE_BYTES = 64 * 1024  # POST /v1/memory/probe body cap (HTTP 413 beyond this)
+DEFAULT_PROBE_LIMIT = 5
+MAX_PROBE_LIMIT = 20
 MAX_TOOL_ITERATIONS = 5  # local tool rounds per request before a final answer is forced
 _LOCAL_TOOL_NAMES = frozenset(t["function"]["name"] for t in [*WORKSPACE_TOOLS, WEB_SEARCH_TOOL])
 _QUERY_LOG_CHARS = 80
@@ -581,6 +584,47 @@ def create_app(
             return _error(409, str(result.get("message", result["error"])), str(result["error"]))
         return JSONResponse(result)
 
+    @app.post("/v1/memory/probe")
+    async def memory_probe(request: Request) -> Response:
+        """OBS-API-003: read-only, non-reinforcing recall; no upstream call, no ledger or access mutation."""
+        media_type = request.headers.get("content-type", "").split(";")[0].strip().lower()
+        if media_type != "application/json":
+            return _error(415, "Content-Type must be application/json", "invalid_request_error")
+        too_large = _error(413, f"Request body exceeds {MAX_PROBE_BYTES} bytes", "invalid_request_error")
+        try:
+            declared = int(request.headers.get("content-length", "0"))
+        except ValueError:
+            declared = 0
+        if declared > MAX_PROBE_BYTES:
+            return too_large
+        received = bytearray()
+        async for chunk in request.stream():
+            received += chunk
+            if len(received) > MAX_PROBE_BYTES:
+                return too_large
+        try:
+            body = json.loads(bytes(received))
+        except (ValueError, RecursionError):
+            return _error(400, "Request body must be valid JSON", "invalid_request_error")
+        if not isinstance(body, dict):
+            return _error(400, "Request body must be a JSON object", "invalid_request_error")
+        query = body.get("query")
+        if not isinstance(query, str) or not query.strip():
+            return _error(400, "'query' must be a non-empty string", "invalid_request_error")
+        limit = body.get("limit", DEFAULT_PROBE_LIMIT)
+        if limit is None:
+            limit = DEFAULT_PROBE_LIMIT
+        if isinstance(limit, bool) or not isinstance(limit, int):
+            return _error(400, "'limit' must be an integer", "invalid_request_error")
+        limit = max(1, min(MAX_PROBE_LIMIT, limit))
+        allow_private = request.headers.get("x-strand-allow-private", "").strip().lower() == "true"
+        try:
+            matches = await resolver.probe(query, limit, allow_private)
+        except Exception:  # noqa: BLE001 - fail closed, never leak a traceback or SQLite internals
+            logger.error("Memory probe failed", exc_info=True)
+            return _error(500, "Memory probe failed", "probe_error")
+        return JSONResponse({"matches": matches, "count": len(matches)})
+
     @app.post("/v1/chat/completions")
     async def chat_completions(request: Request) -> Response:
         media_type = request.headers.get("content-type", "").split(";")[0].strip().lower()
@@ -605,6 +649,18 @@ def create_app(
         messages = payload.get("messages") if isinstance(payload, dict) else None
         if not isinstance(messages, list):
             return _error(400, "'messages' must be a list", "invalid_request_error")
+
+        # OBS-API-002: omitted / blank / "default" model resolves to config.model_default.
+        model = payload.get("model")
+        if model is not None and not isinstance(model, str):
+            return _error(400, "'model' must be a string", "invalid_request_error")
+        if model is None or not model.strip() or model.strip().lower() == "default":
+            model = config.model_default.strip()
+            if not model:
+                return _error(
+                    400, "'model' is not specified and no default model is configured", "invalid_request_error"
+                )
+            payload["model"] = model
 
         session_id = str(
             payload.pop("session_id", None) or request.headers.get("x-session-id") or DEFAULT_SESSION_ID

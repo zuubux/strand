@@ -125,7 +125,7 @@ async def drive(tmp_path, stream, session="s1"):
         await db.upsert_entity("Marcus", "person", "Staff engineer")
         ledger = SessionLedger()
         app = create_app(
-            Config(upstream_url="http://upstream.test/v1"), ContextResolver(db, ledger), upstream, engine
+            Config(model_default="test-model", upstream_url="http://upstream.test/v1"), ContextResolver(db, ledger), upstream, engine
         )
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://strand") as client:
@@ -241,7 +241,7 @@ def test_distillation_semaphore_bounds_concurrency(tmp_path):
     async def scenario():
         async with DatabaseManager(tmp_path / "m.db") as db:
             app = create_app(
-                Config(upstream_url="http://u.test/v1"),
+                Config(model_default="test-model", upstream_url="http://u.test/v1"),
                 ContextResolver(db, SessionLedger()),
                 httpx.AsyncClient(
                     transport=httpx.MockTransport(
@@ -271,7 +271,7 @@ def test_distillation_semaphore_bounds_concurrency(tmp_path):
 def test_overlong_session_id_is_rejected(tmp_path):
     async def scenario():
         async with DatabaseManager(tmp_path / "m.db") as db:
-            app = create_app(Config(upstream_url="http://u.test/v1"), ContextResolver(db, SessionLedger()))
+            app = create_app(Config(model_default="test-model", upstream_url="http://u.test/v1"), ContextResolver(db, SessionLedger()))
             transport = httpx.ASGITransport(app=app)
             async with httpx.AsyncClient(transport=transport, base_url="http://c") as client:
                 return await client.post(

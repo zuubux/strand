@@ -153,7 +153,7 @@ def _proxy_scenario(tmp_path, upstream_handler, payload):
         upstream = httpx.AsyncClient(transport=httpx.MockTransport(upstream_handler))
         async with DatabaseManager(tmp_path / "m.db") as db:
             app = create_app(
-                Config(upstream_url="http://upstream.test/v1", upstream_api_key="k"),
+                Config(model_default="test-model", upstream_url="http://upstream.test/v1", upstream_api_key="k"),
                 ContextResolver(db, SessionLedger()),
                 upstream,
             )

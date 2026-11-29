@@ -98,6 +98,7 @@ async def auth_client(db_path, api_key, upstream_api_key="sk-up"):
     upstream = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     async with DatabaseManager(db_path) as db:
         config = Config(
+            model_default="test-model",
             upstream_url="http://upstream.test/v1", upstream_api_key=upstream_api_key, api_key=api_key
         )
         app = create_app(config, ContextResolver(db, SessionLedger()), upstream)

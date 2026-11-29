@@ -264,7 +264,7 @@ async def _exchange(tmp_path, headers, stream=False):
     async with DatabaseManager(tmp_path / "m.db") as db:
         await db.upsert_entity("Marcus", "person", "Staff engineer")
         await db.upsert_entity("Vault", "private", "Secret vault code")
-        app = create_app(Config(upstream_url="http://upstream.test/v1"), ContextResolver(db, SessionLedger()), upstream, engine)
+        app = create_app(Config(model_default="test-model", upstream_url="http://upstream.test/v1"), ContextResolver(db, SessionLedger()), upstream, engine)
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://strand") as client:
             response = await client.post(

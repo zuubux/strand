@@ -77,6 +77,7 @@ async def tool_proxy(tmp_path, responder, tools_enabled=True, web_search_enabled
     db_path = tmp_path / "m.db"
     async with DatabaseManager(db_path) as db:
         config = Config(
+            model_default="test-model",
             upstream_url="http://upstream.test/v1",
             upstream_api_key="sk-test",
             workspace_roots=[str(workspace)],

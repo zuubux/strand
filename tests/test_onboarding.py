@@ -131,7 +131,7 @@ def _post(tmp_path, headers=None, with_person=False, times=1):
             if with_person:
                 await db.upsert_entity("Marcus", "person", "Staff engineer")
             resolver = ContextResolver(db, SessionLedger())
-            app = create_app(Config(upstream_url="http://upstream.test/v1"), resolver, upstream)
+            app = create_app(Config(model_default="test-model", upstream_url="http://upstream.test/v1"), resolver, upstream)
             transport = httpx.ASGITransport(app=app)
             async with httpx.AsyncClient(transport=transport, base_url="http://strand") as client:
                 for _ in range(times):

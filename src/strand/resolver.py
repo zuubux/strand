@@ -529,13 +529,16 @@ class ContextResolver:
             derived_permanent=isinstance(item, Entity) and is_derived_personality(item.archetype, item.origin),
         )
 
-    async def match_entities(self, query: str, allow_private: bool = False) -> list[Entity]:
+    async def match_entities(
+        self, query: str, allow_private: bool = False, limit: int | None = None
+    ) -> list[Entity]:
         """Entities whose name or metadata alias appears in `query` (case-insensitive, whole word).
 
         Results are ordered by first mention in the query and capped at `max_entities`. An
         archetype-level collection query ("car"/"vehicles" plus "my"/"history"/"past"/"owned")
         also leads with the operator's active owned and previously owned `vehicle` entities.
         """
+        cap = self.max_entities if limit is None else limit
         haystack = query.casefold()
         if not haystack.strip():
             return []
@@ -557,10 +560,10 @@ class ContextResolver:
             ranked.sort(key=lambda r: (-r[3].confidence, r[0], r[1], r[2]))
         matched = [entity for *_, entity in ranked]
         collected = {e.id for e in collection}
-        matched = (collection + [e for e in matched if e.id not in collected])[: self.max_entities]
-        if self.embedder is not None and self.db.vec_enabled and len(matched) < self.max_entities:
-            matched += await self._semantic_hits(query, rows, {e.id for e in matched})
-        return matched[: self.max_entities]
+        matched = (collection + [e for e in matched if e.id not in collected])[:cap]
+        if self.embedder is not None and self.db.vec_enabled and len(matched) < cap:
+            matched += await self._semantic_hits(query, rows, {e.id for e in matched}, cap)
+        return matched[:cap]
 
     async def _operator_vehicles(self, haystack: str, rows: Iterable) -> list[Entity]:
         """Tier 0: active `vehicle` entities the operator owns or previously owned (archetype query).
@@ -586,7 +589,9 @@ class ContextResolver:
                 found[target_id] = _entity_from_row(by_id[target_id])
         return list(found.values())
 
-    async def _semantic_hits(self, query: str, rows: Iterable, taken: set[int]) -> list[Entity]:
+    async def _semantic_hits(
+        self, query: str, rows: Iterable, taken: set[int], cap: int | None = None
+    ) -> list[Entity]:
         """Tier 3: vector KNN over entity embeddings, nearest first, excluding `taken`.
 
         `rows` is already privacy-filtered, so private entities never surface here
@@ -596,8 +601,9 @@ class ContextResolver:
             vector = await asyncio.to_thread(self.embedder.embed, query)
         except EmbeddingUnavailable:
             return []  # lexical-only fallback; the embedder already logged the warning
+        cap = self.max_entities if cap is None else cap
         ids = await self.db.find_similar_entities(
-            vector, limit=self.max_entities * 4 + len(taken), distance_threshold=self.distance_threshold
+            vector, limit=cap * 4 + len(taken), distance_threshold=self.distance_threshold
         )
         by_id = {r["id"]: r for r in rows}
         hits: list[Entity] = []
@@ -609,7 +615,7 @@ class ContextResolver:
             if self.decay_enabled and self._priority(entity, self._clock()) < MIN_EFFECTIVE_PRIORITY:
                 continue
             hits.append(entity)
-        return hits[: self.max_entities - len(taken)]
+        return hits[: cap - len(taken)]
 
     async def _private_ids(self) -> set[int]:
         """Private entity ids: the cached set when fresh, else a direct `PRIVATE_ENTITY_SQL` query."""
@@ -792,3 +798,45 @@ class ContextResolver:
         if not delta.is_empty:  # ERG-CTX-005: keep it replayable if the client drops our prompt
             self.ledger.remember_context(session_id, text, delta.entity_ids, delta.edge_ids)
         return text
+
+    async def probe(self, query: str, limit: int = 5, allow_private: bool = False) -> list[dict[str, Any]]:
+        """OBS-API-003: read-only recall for `query`; matches with one-hop edges, nearest/best first.
+
+        Never touches the `SessionLedger`, never calls `touch_access` (so decay clocks and
+        `access_count` stay untouched) and never reaches an upstream model. Unless `allow_private`,
+        private entities and every edge touching them are omitted. `score` is the entity's
+        effective retrieval priority (confidence, decayed/boosted when decay is enabled).
+        """
+        roots = await self.match_entities(query, allow_private, limit)
+        hidden = set() if allow_private else await self._private_ids()
+        now = self._clock()
+        matches: list[dict[str, Any]] = []
+        for root in roots:
+            rows = await self.db.get_entity_subgraph(
+                root.id, max_hops=1, limit=self.edge_limit, active_only=True
+            )
+            edges: list[dict[str, Any]] = []
+            for row in rows:
+                if not _is_active_edge(row) or row["source_id"] in hidden or row["target_id"] in hidden:
+                    continue
+                if row["source_id"] == root.id:
+                    end = {"target": row["target_name"]}
+                elif row["target_id"] == root.id:
+                    end = {"source": row["source_name"]}
+                else:
+                    continue
+                edges.append(
+                    {"relation": row["relation"], **end, "weight": row["weight"], "confidence": row["confidence"]}
+                )
+            matches.append(
+                {
+                    "id": root.id,
+                    "name": root.name,
+                    "archetype": root.archetype,
+                    "summary": root.summary,
+                    "confidence": root.confidence,
+                    "score": round(self._priority(root, now), 4),
+                    "edges": edges,
+                }
+            )
+        return matches

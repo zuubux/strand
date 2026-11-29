@@ -292,7 +292,7 @@ def test_incoming_query_preview_only_at_debug_level(home, monkeypatch):
         upstream = httpx.AsyncClient(transport=httpx.MockTransport(ok))
         async with DatabaseManager(home / "m.db") as db:
             app = create_app(
-                Config(upstream_url="http://upstream.test/v1", upstream_api_key="sk-test"),
+                Config(model_default="test-model", upstream_url="http://upstream.test/v1", upstream_api_key="sk-test"),
                 ContextResolver(db, SessionLedger()),
                 upstream,
             )

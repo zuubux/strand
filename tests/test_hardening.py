@@ -135,7 +135,7 @@ def test_resolver_failure_fails_open(tmp_path, caplog):
                 raise RuntimeError("corrupt graph")
 
             resolver.resolve = boom  # type: ignore[method-assign]
-            app = create_app(Config(upstream_url="http://upstream.test/v1"), resolver, upstream)
+            app = create_app(Config(model_default="test-model", upstream_url="http://upstream.test/v1"), resolver, upstream)
             transport = httpx.ASGITransport(app=app)
             async with httpx.AsyncClient(transport=transport, base_url="http://strand") as client:
                 payload = {"messages": [{"role": "user", "content": "Tell me about Marcus"}]}
