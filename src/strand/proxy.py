@@ -375,6 +375,20 @@ async def _run_tool_call(
     return (await _run_tool_call_full(call, roots, redact))[0]
 
 
+_FALSE_FLAGS = frozenset({"false", "0", "no", "off"})
+_TRUE_FLAGS = frozenset({"true", "1", "yes", "on"})
+
+
+def _header_flag(value: str | None, default: bool) -> bool:
+    """Parse a boolean request header; absent or unrecognised values fall back to `default`."""
+    text = (value or "").strip().lower()
+    if text in _FALSE_FLAGS:
+        return False
+    if text in _TRUE_FLAGS:
+        return True
+    return default
+
+
 def _error(status: int, message: str, kind: str) -> JSONResponse:
     return JSONResponse({"error": {"message": message, "type": kind}}, status_code=status)
 
@@ -436,12 +450,17 @@ def create_app(
             except Exception:
                 logger.warning("Operator re-anchor failed session=%r", session_id, exc_info=True)
 
-    def schedule_distillation(session_id: str, query: str, response: str, allow_private: bool = False) -> None:
+    def schedule_distillation(
+        session_id: str, query: str, response: str, allow_private: bool = False, distill: bool = True
+    ) -> None:
         """Fire-and-forget; process_exchange swallows its own errors.
 
         Never distills an exchange served with private egress context (C1): the reply may quote
         private facts, and distilling it would launder them into public, un-flagged entities.
         """
+        if not distill:
+            logger.info("Skipping distillation session=%r: X-Strand-Distill disabled for this exchange", session_id)
+            return
         if allow_private:
             logger.info("Skipping distillation session=%r: private context allowed for this exchange", session_id)
             return
@@ -594,6 +613,7 @@ def create_app(
             return _error(400, f"session_id must be at most {MAX_SESSION_ID_LEN} characters", "invalid_request_error")
         query = _last_user_query(messages)
         allow_private = request.headers.get("x-strand-allow-private", "").strip().lower() == "true"
+        distill = _header_flag(request.headers.get("x-strand-distill"), True)  # OBS-API-001
         # Sanitize the whole query before cutting the preview: truncating first could leave a
         # partial secret too short for the redaction patterns to match.
         preview = sanitize_text(query)[:_QUERY_LOG_CHARS]
@@ -668,7 +688,7 @@ def create_app(
                 logger.warning("Upstream error status=%d; session %r reset", upstream.status_code, session_id)
                 resolver.ledger.reset(session_id)
             else:
-                schedule_distillation(session_id, query, _completion_text(body), allow_private)
+                schedule_distillation(session_id, query, _completion_text(body), allow_private, distill)
             return Response(
                 body,
                 status_code=upstream.status_code,
@@ -708,7 +728,7 @@ def create_app(
                 )
                 resolver.ledger.reset(session_id)
                 return
-            schedule_distillation(session_id, query, _stream_text(raw), allow_private)
+            schedule_distillation(session_id, query, _stream_text(raw), allow_private, distill)
 
         return StreamingResponse(
             relay(),

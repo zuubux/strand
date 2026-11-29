@@ -497,3 +497,90 @@ def test_config_file_toggles_apply_to_subsequent_requests(tmp_path):
     assert "web_search" in _tool_names(second) and "extra_body" not in second
     assert "extra_body" not in third and "tools" not in third
     assert "extra_body" not in fourth and "tools" not in fourth
+
+
+async def _distill_probe(tmp_path, headers, stream=False, query="Call me Alice, I am the staff engineer on Atlas"):
+    """POST one exchange through a real DistillationEngine; return (upstream requests, SLM calls, episodes, entity names)."""
+    from strand.distill import DistillationEngine
+    from strand.extractors import LLMExtractor
+
+    slm_calls: list[httpx.Request] = []
+    seen: list[httpx.Request] = []
+
+    def slm_handler(request: httpx.Request) -> httpx.Response:
+        slm_calls.append(request)
+        return _model_b_operator(request)
+
+    def upstream_handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        if stream:
+            return httpx.Response(200, stream=httpx.ByteStream(SSE_BODY), headers={"content-type": "text/event-stream"})
+        text = "Nice to meet you, Alice. I will remember that you are the staff engineer on the Atlas project."
+        return httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": text}}]})
+
+    upstream = httpx.AsyncClient(transport=httpx.MockTransport(upstream_handler))
+    slm = httpx.AsyncClient(transport=httpx.MockTransport(slm_handler))
+    async with DatabaseManager(tmp_path / "d.db") as db:
+        await db.upsert_entity("Marcus", "person", "Staff engineer")
+        await db.upsert_entity("Vault", "project", "Secret plans", {"private": True})
+        engine = DistillationEngine(db, extractor=LLMExtractor("http://slm.test/v1", "tiny", client=slm))
+        app = create_app(Config(upstream_url="http://upstream.test/v1"), ContextResolver(db, SessionLedger()), upstream, engine)
+        body = {"messages": [{"role": "user", "content": query}], "session_id": "s"}
+        if stream:
+            body["stream"] = True
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://strand") as client:
+            response = await client.post("/v1/chat/completions", json=body, headers=headers)
+            assert response.status_code == 200
+            await asyncio.gather(*app.state.background_tasks)
+        await upstream.aclose()
+        await slm.aclose()
+        async with db.conn.execute("SELECT COUNT(*) FROM episodes") as cur:
+            episodes = (await cur.fetchone())[0]
+        async with db.conn.execute("SELECT name FROM entities") as cur:
+            names = {r[0] for r in await cur.fetchall()}
+    return seen, slm_calls, episodes, names
+
+
+def _distill_run(tmp_path, monkeypatch, headers, **kwargs):
+    import strand.extractors as ex
+
+    monkeypatch.setattr(ex, "get_host_context", lambda: dict(HOST))
+    return run(_distill_probe(tmp_path, headers, **kwargs))
+
+
+def test_distill_false_skips_distillation_but_injects_context(tmp_path, monkeypatch):
+    seen, slm_calls, episodes, names = _distill_run(
+        tmp_path, monkeypatch, {"X-Strand-Distill": "false"}, query="Marcus: call me Alice, I am the staff engineer on Atlas"
+    )
+    messages = body_of(seen[0])["messages"]
+    assert messages[0]["role"] == "system" and "Marcus (person): Staff engineer" in messages[0]["content"]
+    assert slm_calls == [] and episodes == 0
+    assert names == {"Marcus", "Vault"}
+
+
+def test_distill_false_streaming_completes_and_skips_distillation(tmp_path, monkeypatch):
+    seen, slm_calls, episodes, names = _distill_run(tmp_path, monkeypatch, {"X-Strand-Distill": "off"}, stream=True)
+    assert body_of(seen[0])["stream"] is True
+    assert slm_calls == [] and episodes == 0 and names == {"Marcus", "Vault"}
+
+
+def test_distill_false_does_not_widen_private_egress(tmp_path, monkeypatch):
+    query = "Tell me about Vault and how Atlas relates to it"
+    (tmp_path / "default").mkdir()
+    (tmp_path / "allowed").mkdir()
+    seen, *_ = _distill_run(tmp_path / "default", monkeypatch, {"X-Strand-Distill": "0"}, query=query)
+    assert "Secret plans" not in json.dumps(body_of(seen[0])["messages"])
+    seen, *_ = _distill_run(
+        tmp_path / "allowed",
+        monkeypatch,
+        {"X-Strand-Distill": "0", "X-Strand-Allow-Private": "true"},
+        query=query,
+    )
+    assert "Secret plans" in json.dumps(body_of(seen[0])["messages"])
+
+
+def test_distill_default_and_true_still_distill(tmp_path, monkeypatch):
+    for name, headers in (("absent", {}), ("true", {"X-Strand-Distill": "yes"})):
+        (tmp_path / name).mkdir()
+        _, slm_calls, episodes, names = _distill_run(tmp_path / name, monkeypatch, headers)
+        assert len(slm_calls) == 1 and episodes >= 1 and "Alice" in names
