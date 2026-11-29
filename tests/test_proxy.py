@@ -828,3 +828,197 @@ def test_probe_endpoint_keeps_private_keychron_hidden_unless_allowed(tmp_path):
     default, allowed = run(scenario())
     assert not any("Keychron" in m["name"] for m in default["matches"])
     assert allowed["matches"][0]["name"] == "Keychron K2 Pro"
+
+
+# --- OBS-API-004: GET /v1/memory/entities & /v1/memory/stats -----------------------------------
+
+
+async def _graph_seed(db):
+    """On top of the probe seed: Atlas(project) Marcus(person) Vault(private)."""
+    nova = await db.upsert_entity("Nova", "Project", "Second project", confidence=0.5)
+    style = await db.upsert_entity("Terse", "preference", "Likes terse answers", confidence=0.9)
+    marcus, vault = await db._resolve_entity_id("Marcus"), await db._resolve_entity_id("Vault")
+    await db.upsert_edge(marcus, nova, "reviews")
+    await db.upsert_edge(marcus, style, "likes")
+    await db.deprecate_edge("Marcus", "Terse", "likes")
+    await db.upsert_edge(vault, nova, "feeds")
+    await db.record_episode("s1", "Something happened")
+    await db.record_episode("s1", "Another thing")
+    for name, ts in (("Atlas", "2026-01-01 00:00:00"), ("Marcus", "2026-01-03 00:00:00"),
+                     ("Nova", "2026-01-02 00:00:00"), ("Terse", "2026-01-04 00:00:00")):
+        await db.conn.execute("UPDATE entities SET updated_at = ? WHERE name = ?", (ts, name))
+    await db.conn.commit()
+    return nova, style
+
+
+@asynccontextmanager
+async def _graph_client(tmp_path, **config_kwargs):
+    async with _probe_client(tmp_path, **config_kwargs) as (client, seen, db, resolver):
+        await _graph_seed(db)
+        yield client, seen, db, resolver
+
+
+def _get(path, **kw):
+    async def scenario():
+        async with _graph_client(kw.pop("tmp_path"), **kw.pop("config", {})) as (client, _, _, _):
+            return await client.get(path, **kw)
+
+    return run(scenario())
+
+
+def test_entities_default_listing_excludes_private_and_counts_edges(tmp_path):
+    response = _get("/v1/memory/entities", tmp_path=tmp_path)
+    assert response.status_code == 200
+    data = response.json()
+    assert [e["name"] for e in data["entities"]] == ["Terse", "Marcus", "Nova", "Atlas"]
+    assert data["count"] == 4 and data["total"] == 4
+    by_name = {e["name"]: e for e in data["entities"]}
+    assert set(by_name["Atlas"]) == {
+        "id", "name", "archetype", "summary", "confidence", "origin", "updated_at", "edge_count"
+    }
+    # Marcus: leads Atlas + reviews Nova (likes Terse is deprecated)
+    assert by_name["Marcus"]["edge_count"] == 2
+    assert by_name["Atlas"]["edge_count"] == 1  # Vault->Atlas hidden
+    assert by_name["Nova"]["edge_count"] == 1  # Vault->Nova hidden
+    assert by_name["Terse"]["edge_count"] == 0
+    assert "Vault" not in json.dumps(data) and "feeds" not in json.dumps(data)
+
+
+def test_entities_private_revealed_only_with_header(tmp_path):
+    async def scenario():
+        async with _graph_client(tmp_path) as (client, _, _, _):
+            return (
+                (await client.get("/v1/memory/entities", headers={"X-Strand-Allow-Private": "true"})).json(),
+                (await client.get("/v1/memory/entities", headers={"X-Strand-Allow-Private": "1"})).json(),
+            )
+
+    allowed, falsy = run(scenario())
+    by_name = {e["name"]: e for e in allowed["entities"]}
+    assert allowed["total"] == 5 and "Vault" in by_name
+    assert by_name["Atlas"]["edge_count"] == 2 and by_name["Nova"]["edge_count"] == 2
+    assert by_name["Vault"]["edge_count"] == 2
+    assert falsy["total"] == 4
+
+
+def test_entities_filters_sort_and_pagination(tmp_path):
+    async def scenario():
+        async with _graph_client(tmp_path) as (client, _, _, _):
+            g = client.get
+            return {
+                "arch": (await g("/v1/memory/entities", params={"archetype": "PROJECT"})).json(),
+                "blank": (await g("/v1/memory/entities", params={"archetype": "  "})).json(),
+                "conf": (await g("/v1/memory/entities", params={"min_confidence": "0.9"})).json(),
+                "s_conf": (await g("/v1/memory/entities", params={"sort": "Confidence"})).json(),
+                "s_name": (await g("/v1/memory/entities", params={"sort": "name"})).json(),
+                "s_upd": (await g("/v1/memory/entities", params={"sort": "updated"})).json(),
+                "page": (await g("/v1/memory/entities", params={"sort": "name", "limit": 2, "offset": 1})).json(),
+                "past": (await g("/v1/memory/entities", params={"offset": 50})).json(),
+                "clamp0": (await g("/v1/memory/entities", params={"limit": 0})).json(),
+                "clamp_hi": (await g("/v1/memory/entities", params={"limit": 999})).json(),
+            }
+
+    r = run(scenario())
+    assert sorted(e["name"] for e in r["arch"]["entities"]) == ["Atlas", "Nova"] and r["arch"]["total"] == 2
+    assert r["blank"]["total"] == 4
+    assert sorted(e["name"] for e in r["conf"]["entities"]) == ["Atlas", "Marcus", "Terse"]
+    assert [e["name"] for e in r["s_conf"]["entities"]] == ["Marcus", "Atlas", "Terse", "Nova"]
+    assert [e["name"] for e in r["s_name"]["entities"]] == ["Atlas", "Marcus", "Nova", "Terse"]
+    assert [e["name"] for e in r["s_upd"]["entities"]] == ["Terse", "Marcus", "Nova", "Atlas"]
+    assert [e["name"] for e in r["page"]["entities"]] == ["Marcus", "Nova"]
+    assert r["page"]["count"] == 2 and r["page"]["total"] == 4
+    assert r["past"]["count"] == 0 and r["past"]["total"] == 4
+    assert r["clamp0"]["count"] == 1 and r["clamp_hi"]["count"] == 4
+
+
+def test_entities_invalid_params_return_400(tmp_path):
+    async def scenario():
+        async with _graph_client(tmp_path) as (client, _, _, _):
+            bad = [
+                {"min_confidence": "nan"}, {"min_confidence": "inf"}, {"min_confidence": "1.5"},
+                {"min_confidence": "-0.1"}, {"min_confidence": "x"}, {"offset": "-1"}, {"offset": "x"},
+                {"sort": "invalid"}, {"limit": "abc"}, {"limit": "1.5"},
+            ]
+            return [(await client.get("/v1/memory/entities", params=p)).status_code for p in bad]
+
+    assert run(scenario()) == [400] * 10
+
+
+def test_stats_counts_and_privacy(tmp_path):
+    async def scenario():
+        async with _graph_client(tmp_path) as (client, _, _, _):
+            return (
+                await client.get("/v1/memory/stats"),
+                await client.get("/v1/memory/stats", headers={"X-Strand-Allow-Private": "true"}),
+            )
+
+    default, allowed = run(scenario())
+    assert default.status_code == 200
+    assert default.json() == {
+        "entities": 4,
+        "edges": 2,
+        "episodes": 2,
+        "by_archetype": {"Project": 1, "person": 1, "preference": 1, "project": 1},
+    }
+    assert allowed.json() == {
+        "entities": 5,
+        "edges": 4,
+        "episodes": 2,
+        "by_archetype": {"Project": 1, "person": 1, "preference": 1, "project": 2},
+    }
+
+
+def test_stats_empty_graph(tmp_path):
+    async def scenario():
+        async with DatabaseManager(tmp_path / "e.db") as db:
+            app = create_app(Config(model_default="m"), ContextResolver(db, SessionLedger()), httpx.AsyncClient())
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://strand") as c:
+                return (await c.get("/v1/memory/stats")).json(), (await c.get("/v1/memory/entities")).json()
+
+    stats, listing = run(scenario())
+    assert stats == {"entities": 0, "edges": 0, "episodes": 0, "by_archetype": {}}
+    assert listing == {"entities": [], "count": 0, "total": 0}
+
+
+def test_graph_endpoints_require_bearer_when_api_key_set(tmp_path):
+    async def scenario():
+        async with _graph_client(tmp_path, api_key="secret") as (client, _, _, _):
+            out = []
+            for path in ("/v1/memory/entities", "/v1/memory/stats"):
+                out.append((await client.get(path)).status_code)
+                out.append((await client.get(path, headers={"Authorization": "Bearer wrong"})).status_code)
+                out.append((await client.get(path, headers={"Authorization": "Bearer secret"})).status_code)
+            return out
+
+    assert run(scenario()) == [401, 401, 200, 401, 401, 200]
+
+
+def test_graph_endpoints_are_read_only_and_leak_nothing_on_error(tmp_path):
+    async def snapshot(db):
+        async with db.conn.execute(
+            "SELECT SUM(access_count), COUNT(last_accessed_at) FROM entities"
+        ) as cur:
+            ents = tuple(await cur.fetchone())
+        async with db.conn.execute("SELECT SUM(access_count), COUNT(last_accessed_at) FROM edges") as cur:
+            return ents, tuple(await cur.fetchone())
+
+    async def scenario():
+        async with _graph_client(tmp_path) as (client, seen, db, resolver):
+            before = await snapshot(db)
+            for _ in range(3):
+                assert (await client.get("/v1/memory/entities")).status_code == 200
+                assert (await client.get("/v1/memory/stats")).status_code == 200
+            assert await snapshot(db) == before and before[0][0] == 0
+            assert resolver.ledger.seen_entity_ids("s") == set() if hasattr(resolver.ledger, "seen_entity_ids") else True
+
+            async def boom(*_a, **_k):
+                raise RuntimeError(f"sqlite at {tmp_path}/p.db exploded")
+
+            resolver.db.list_entities = boom
+            resolver.db.graph_stats = boom
+            return [await client.get("/v1/memory/entities"), await client.get("/v1/memory/stats"), seen]
+
+    a, b, seen = run(scenario())
+    for response in (a, b):
+        assert response.status_code == 500
+        assert "exploded" not in response.text and "p.db" not in response.text and "Traceback" not in response.text
+    assert seen == []

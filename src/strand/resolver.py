@@ -823,6 +823,22 @@ class ContextResolver:
             self.ledger.remember_context(session_id, text, delta.entity_ids, delta.edge_ids)
         return text
 
+    async def list_entities(
+        self,
+        archetype: str | None = None,
+        min_confidence: float | None = None,
+        sort: str = "updated",
+        limit: int = 20,
+        offset: int = 0,
+        allow_private: bool = False,
+    ) -> tuple[list[dict[str, Any]], int]:
+        """OBS-API-004: read-only enumeration; never touches the ledger or `touch_access`."""
+        return await self.db.list_entities(archetype, min_confidence, sort, limit, offset, allow_private)
+
+    async def graph_stats(self, allow_private: bool = False) -> dict[str, Any]:
+        """OBS-API-004: read-only graph totals; never touches the ledger or `touch_access`."""
+        return await self.db.graph_stats(allow_private)
+
     async def probe(self, query: str, limit: int = 5, allow_private: bool = False) -> list[dict[str, Any]]:
         """OBS-API-003: read-only recall for `query`; matches with one-hop edges, nearest/best first.
 

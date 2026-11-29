@@ -5,6 +5,7 @@ import copy
 import hmac
 import dataclasses
 import json
+import math
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -34,6 +35,9 @@ MAX_REQUEST_BYTES = 10 * 1024 * 1024  # POST /v1/chat/completions body cap (HTTP
 MAX_PROBE_BYTES = 64 * 1024  # POST /v1/memory/probe body cap (HTTP 413 beyond this)
 DEFAULT_PROBE_LIMIT = 5
 MAX_PROBE_LIMIT = 20
+DEFAULT_ENTITIES_LIMIT = 20  # GET /v1/memory/entities
+MAX_ENTITIES_LIMIT = 100
+ENTITY_SORTS = frozenset({"updated", "confidence", "name"})
 MAX_TOOL_ITERATIONS = 5  # local tool rounds per request before a final answer is forced
 _LOCAL_TOOL_NAMES = frozenset(t["function"]["name"] for t in [*WORKSPACE_TOOLS, WEB_SEARCH_TOOL])
 _QUERY_LOG_CHARS = 80
@@ -624,6 +628,52 @@ def create_app(
             logger.error("Memory probe failed", exc_info=True)
             return _error(500, "Memory probe failed", "probe_error")
         return JSONResponse({"matches": matches, "count": len(matches)})
+
+    @app.get("/v1/memory/entities")
+    async def memory_entities(request: Request) -> Response:
+        """OBS-API-004: read-only entity enumeration; no ledger or access mutation."""
+        q = request.query_params
+        bad = "invalid_request_error"
+        archetype = (q.get("archetype") or "").strip() or None
+        min_confidence: float | None = None
+        if "min_confidence" in q:
+            try:
+                min_confidence = float(q["min_confidence"])
+            except ValueError:
+                return _error(400, "'min_confidence' must be a number", bad)
+            if not math.isfinite(min_confidence) or not 0.0 <= min_confidence <= 1.0:
+                return _error(400, "'min_confidence' must be between 0.0 and 1.0", bad)
+        try:
+            limit = int(q["limit"]) if "limit" in q else DEFAULT_ENTITIES_LIMIT
+            offset = int(q["offset"]) if "offset" in q else 0
+        except ValueError:
+            return _error(400, "'limit' and 'offset' must be integers", bad)
+        limit = max(1, min(MAX_ENTITIES_LIMIT, limit))
+        if offset < 0:
+            return _error(400, "'offset' must be >= 0", bad)
+        sort = (q.get("sort") or "updated").strip().lower() if "sort" in q else "updated"
+        if sort not in ENTITY_SORTS:
+            return _error(400, "'sort' must be one of: updated, confidence, name", bad)
+        allow_private = request.headers.get("x-strand-allow-private", "").strip().lower() == "true"
+        try:
+            entities, total = await resolver.list_entities(
+                archetype, min_confidence, sort, limit, offset, allow_private
+            )
+        except Exception:  # noqa: BLE001 - fail closed, never leak a traceback or SQLite internals
+            logger.error("Memory entities listing failed", exc_info=True)
+            return _error(500, "Memory entities listing failed", "entities_error")
+        return JSONResponse({"entities": entities, "count": len(entities), "total": total})
+
+    @app.get("/v1/memory/stats")
+    async def memory_stats(request: Request) -> Response:
+        """OBS-API-004: read-only graph totals; no ledger or access mutation."""
+        allow_private = request.headers.get("x-strand-allow-private", "").strip().lower() == "true"
+        try:
+            stats = await resolver.graph_stats(allow_private)
+        except Exception:  # noqa: BLE001 - fail closed, never leak a traceback or SQLite internals
+            logger.error("Memory stats failed", exc_info=True)
+            return _error(500, "Memory stats failed", "stats_error")
+        return JSONResponse(stats)
 
     @app.post("/v1/chat/completions")
     async def chat_completions(request: Request) -> Response:

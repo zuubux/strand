@@ -770,6 +770,79 @@ class DatabaseManager:
             results.append(item)
         return results
 
+    async def list_entities(
+        self,
+        archetype: str | None = None,
+        min_confidence: float | None = None,
+        sort: str = "updated",
+        limit: int = 20,
+        offset: int = 0,
+        allow_private: bool = False,
+    ) -> tuple[list[dict[str, Any]], int]:
+        """OBS-API-004: read-only page of entities plus the pre-pagination match total.
+
+        `edge_count` counts active edges incident to the entity whose opposite endpoint is visible
+        under `allow_private`. Never mutates anything (no `touch_access`).
+        """
+        order = {
+            "updated": "e.updated_at DESC, e.id DESC",
+            "confidence": "e.confidence DESC, e.id DESC",
+            "name": "e.name COLLATE NOCASE ASC, e.id ASC",
+        }[sort]
+        where = (
+            "(:allow = 1 OR NOT " + PRIVATE_ENTITY_SQL.format(t="e") + ") "
+            "AND (:arch IS NULL OR lower(e.archetype) = :arch) "
+            "AND (:minc IS NULL OR e.confidence >= :minc)"
+        )
+        params: dict[str, Any] = {
+            "allow": int(allow_private),
+            "arch": archetype.lower() if archetype else None,
+            "minc": min_confidence,
+        }
+        async with self.conn.execute(f"SELECT COUNT(*) FROM entities AS e WHERE {where}", params) as cur:
+            total = (await cur.fetchone())[0]
+        sql = (
+            "SELECT e.id, e.name, e.archetype, e.summary, e.confidence, e.origin, e.updated_at, "
+            "(SELECT COUNT(*) FROM edges AS ed "
+            "JOIN entities AS o ON o.id = CASE WHEN ed.source_id = e.id THEN ed.target_id ELSE ed.source_id END "
+            "WHERE (ed.source_id = e.id OR ed.target_id = e.id) AND ("
+            + _ACTIVE.format(t="ed")
+            + ") AND (:allow = 1 OR NOT "
+            + PRIVATE_ENTITY_SQL.format(t="o")
+            + f")) AS edge_count FROM entities AS e WHERE {where} ORDER BY {order} LIMIT :limit OFFSET :offset"
+        )
+        async with self.conn.execute(sql, {**params, "limit": limit, "offset": offset}) as cur:
+            rows = await cur.fetchall()
+        return [dict(r) for r in rows], int(total)
+
+    async def graph_stats(self, allow_private: bool = False) -> dict[str, Any]:
+        """OBS-API-004: read-only graph totals scoped to the caller's privacy level."""
+        allow = int(allow_private)
+        visible = "(:allow = 1 OR NOT " + PRIVATE_ENTITY_SQL.format(t="e") + ")"
+        async with self.conn.execute(
+            f"SELECT e.archetype AS archetype, COUNT(*) AS n FROM entities AS e WHERE {visible} "
+            "GROUP BY e.archetype ORDER BY e.archetype",
+            {"allow": allow},
+        ) as cur:
+            by_archetype = {r["archetype"]: r["n"] for r in await cur.fetchall()}
+        async with self.conn.execute(
+            "SELECT COUNT(*) FROM edges AS ed "
+            "JOIN entities AS s ON s.id = ed.source_id JOIN entities AS t ON t.id = ed.target_id "
+            "WHERE (" + _ACTIVE.format(t="ed") + ") "
+            "AND (:allow = 1 OR (NOT " + PRIVATE_ENTITY_SQL.format(t="s")
+            + " AND NOT " + PRIVATE_ENTITY_SQL.format(t="t") + "))",
+            {"allow": allow},
+        ) as cur:
+            edges = (await cur.fetchone())[0]
+        async with self.conn.execute("SELECT COUNT(*) FROM episodes") as cur:
+            episodes = (await cur.fetchone())[0]
+        return {
+            "entities": sum(by_archetype.values()),
+            "edges": int(edges),
+            "episodes": int(episodes),
+            "by_archetype": by_archetype,
+        }
+
     async def touch_access(self, entity_ids: Sequence[int], edge_ids: Sequence[int]) -> None:
         """Reinforce facts: `access_count += 1` and `last_accessed_at = now` for the given ids.
 
