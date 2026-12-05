@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import codecs
+import dataclasses
 import getpass
 import json
 import os
@@ -556,6 +557,7 @@ class Bridge(QObject):
         self._config = config if config is not None else load_config()
         self._operator_override = str(_read_file(default_config_path()).get("operator_name") or "").strip()
         self._stance_nodes: list[dict[str, str]] = []
+        self._explicit_model = (model or "").strip() or None
         self._model = resolve_model(self._config, explicit=model)
         self._session_id = f"ui-{uuid.uuid4().hex[:12]}"
         self._uds_path, self._base_url = resolve_endpoint(self._config)
@@ -1542,7 +1544,17 @@ class Bridge(QObject):
                 raise
         except (OSError, ValueError, TypeError):
             return False
+        if "model_default" in updates:
+            self._sync_model_default(updates["model_default"])
         return True
+
+    def _sync_model_default(self, saved: str) -> None:
+        """Rebind the live model to a freshly saved `model_default` (emits modelChanged).
+
+        An explicit `Bridge(model=...)` or `$STRAND_UI_MODEL` keeps pinning the session.
+        """
+        self._config = dataclasses.replace(self._config, model_default=saved)
+        self.setModel(resolve_model(self._config, explicit=self._explicit_model))
 
     @Slot(str, str, str, str, result=bool)
     def configureEngine(self, provider: str, apiKey: str, model: str, endpointUrl: str = "") -> bool:

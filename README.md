@@ -3,7 +3,6 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
 [![Platform: Linux](https://img.shields.io/badge/platform-Linux%20%7C%20Wayland-informational)](#)
-[![Tests: 724 passed](https://img.shields.io/badge/tests-724%20passed%20(offline)-success)](#)
 
 A quiet, local memory service for your LLM tools on Linux.
 

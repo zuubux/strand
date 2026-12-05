@@ -6,7 +6,7 @@ import httpx
 
 from strand.config import Config
 from strand.db import DatabaseManager
-from strand.proxy import MAX_TOOL_ITERATIONS, create_app
+from strand.proxy import EMPTY_SYNTHESIS_FALLBACK, GUARD_SYNTHESIS_PROMPT, MAX_TOOL_ITERATIONS, create_app
 from strand.resolver import ContextResolver
 from strand.session import TOOL_EVICT_MIN_CHARS, SessionLedger
 
@@ -196,7 +196,7 @@ def test_tools_disabled_not_attached_or_executed(tmp_path):
 
 def test_loop_guard_caps_iterations(tmp_path):
     def responder(n, payload):
-        if payload.get("tool_choice") == "none":
+        if payload["messages"][-1]["content"] == GUARD_SYNTHESIS_PROMPT:
             return httpx.Response(200, json=text_body("Giving up looping; final answer here."))
         return httpx.Response(200, json=tool_call_body(arguments={"path": str(tmp_path / "ws" / "notes.txt")}, call_id=f"c{n}"))
 
@@ -209,13 +209,16 @@ def test_loop_guard_caps_iterations(tmp_path):
 
     response, seen = run(scenario())
     assert len(seen) == MAX_TOOL_ITERATIONS + 1
-    assert seen[-1]["tool_choice"] == "none"
+    assert MAX_TOOL_ITERATIONS == 8
+    assert "tools" in seen[-1] and "tool_choice" not in seen[-1]
+    assert seen[-1]["messages"][-1] == {"role": "user", "content": GUARD_SYNTHESIS_PROMPT}
+    assert all("tools" in body for body in seen[:-1])
     assert "final answer" in response.json()["choices"][0]["message"]["content"]
 
 
 def test_loop_guard_empty_final_answer_falls_back_cleanly(tmp_path):
     def responder(n, payload):
-        if payload.get("tool_choice") == "none":
+        if payload["messages"][-1]["content"] == GUARD_SYNTHESIS_PROMPT:
             return httpx.Response(200, json=text_body(""))
         return httpx.Response(200, json=tool_call_body(arguments={"path": str(tmp_path / "ws" / "notes.txt")}, call_id=f"c{n}"))
 
@@ -228,12 +231,42 @@ def test_loop_guard_empty_final_answer_falls_back_cleanly(tmp_path):
 
     response, seen = run(scenario())
     assert len(seen) == MAX_TOOL_ITERATIONS + 1
-    assert seen[-1]["tool_choice"] == "none"
+    assert MAX_TOOL_ITERATIONS == 8
+    assert "tools" in seen[-1] and "tool_choice" not in seen[-1]
+    assert seen[-1]["messages"][-1] == {"role": "user", "content": GUARD_SYNTHESIS_PROMPT}
+    assert any(m["role"] == "tool" for m in seen[-1]["messages"])
+    assert all("tools" in body for body in seen[:-1])
     assert response.status_code == 200
     message = response.json()["choices"][0]["message"]
     assert message["role"] == "assistant"
-    assert (message["content"] or "").strip() == ""
+    assert message["content"] == EMPTY_SYNTHESIS_FALLBACK
+    assert "step limit" in message["content"]
     assert not message.get("tool_calls")
+
+
+def test_guard_empty_final_answer_streams_fallback_sse(tmp_path):
+    def responder(n, payload):
+        if payload["messages"][-1]["content"] == GUARD_SYNTHESIS_PROMPT:
+            return httpx.Response(200, content=sse_text(""))
+        return httpx.Response(
+            200,
+            content=sse_tool_call("read_file", json.dumps({"path": str(tmp_path / "ws" / "notes.txt")}), f"c{n}"),
+        )
+
+    async def scenario():
+        async with tool_proxy(tmp_path, responder) as (client, seen, *_):
+            response = await client.post(
+                "/v1/chat/completions",
+                json={"stream": True, "messages": [{"role": "user", "content": QUESTION}]},
+            )
+            return response, seen
+
+    response, seen = run(scenario())
+    assert len(seen) == MAX_TOOL_ITERATIONS + 1
+    assert "tools" in seen[-1]
+    assert response.status_code == 200
+    assert EMPTY_SYNTHESIS_FALLBACK in response.text
+    assert response.text.rstrip().endswith("data: [DONE]")
 
 
 def test_workspace_tool_descriptions_state_scope():

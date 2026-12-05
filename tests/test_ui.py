@@ -2726,3 +2726,29 @@ def test_qml_lock_button_and_unlocked_banner_follow_private_mode(qapp):
     assert lock.property("active") is False
     assert banner.property("visible") is False
     engine.deleteLater()
+
+
+def test_save_config_model_default_syncs_live_model(qapp, home, monkeypatch):
+    monkeypatch.delenv("STRAND_UI_MODEL", raising=False)
+    factory = lambda: httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(200, json={})))
+    b = Bridge(config=Config(model_default="old-model"), client_factory=factory)
+    assert b.modelName == "old-model"
+    seen = []
+    b.modelChanged.connect(lambda: seen.append(b.modelName))
+    assert b.saveConfig({"model_default": "models/gemini-3.6-flash"}) is True
+    assert b.modelName == "models/gemini-3.6-flash"
+    assert seen == ["models/gemini-3.6-flash"]
+    assert b.saveConfig({"model_default": "models/gemini-3.6-flash"}) is True  # unchanged: no emit
+    assert b.saveConfig({"persona_prompt": "x"}) is True
+    assert len(seen) == 1
+
+    pinned = Bridge(config=Config(model_default="old-model"), model="pinned", client_factory=factory)
+    got = []
+    pinned.modelChanged.connect(lambda: got.append(1))
+    assert pinned.saveConfig({"model_default": "models/other"}) is True
+    assert pinned.modelName == "pinned" and got == []
+
+    monkeypatch.setenv("STRAND_UI_MODEL", "env-model")
+    env_b = Bridge(config=Config(), client_factory=factory)
+    assert env_b.saveConfig({"model_default": "models/other"}) is True
+    assert env_b.modelName == "env-model"

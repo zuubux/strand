@@ -6,6 +6,7 @@ import hmac
 import dataclasses
 import json
 import math
+import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -38,8 +39,16 @@ MAX_PROBE_LIMIT = 20
 DEFAULT_ENTITIES_LIMIT = 20  # GET /v1/memory/entities
 MAX_ENTITIES_LIMIT = 100
 ENTITY_SORTS = frozenset({"updated", "confidence", "name"})
-MAX_TOOL_ITERATIONS = 5  # local tool rounds per request before a final answer is forced
+MAX_TOOL_ITERATIONS = 8  # local tool rounds per request before a final answer is forced
 _LOCAL_TOOL_NAMES = frozenset(t["function"]["name"] for t in [*WORKSPACE_TOOLS, WEB_SEARCH_TOOL])
+GUARD_SYNTHESIS_PROMPT = (
+    "Tool call limit reached. Answer the user's request directly using only the information "
+    "gathered so far, without calling any tools."
+)
+EMPTY_SYNTHESIS_FALLBACK = (
+    "The workspace lookup reached its step limit before the model produced a summary. "
+    "Please narrow the request (for example, name a specific file or section) and try again."
+)
 _QUERY_LOG_CHARS = 80
 _CONTEXT_ROLES = ("system", "developer")
 
@@ -382,6 +391,25 @@ async def _run_tool_call(
     return (await _run_tool_call_full(call, roots, redact))[0]
 
 
+def _fallback_response(streaming: bool, model: Any) -> httpx.Response:
+    """Valid OpenAI-compatible assistant reply (SSE or JSON) carrying the empty-synthesis fallback."""
+    model_name = model if isinstance(model, str) else "strand"
+    base = {"id": "chatcmpl-strand-fallback", "created": int(time.time()), "model": model_name}
+    if streaming:
+        chunks = [
+            {**base, "object": "chat.completion.chunk", "choices": [{"index": 0, "delta": {"role": "assistant", "content": EMPTY_SYNTHESIS_FALLBACK}, "finish_reason": None}]},
+            {**base, "object": "chat.completion.chunk", "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+        ]
+        raw = "".join(f"data: {json.dumps(c)}\n\n" for c in chunks) + "data: [DONE]\n\n"
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=raw.encode())
+    body = {
+        **base,
+        "object": "chat.completion",
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": EMPTY_SYNTHESIS_FALLBACK}, "finish_reason": "stop"}],
+    }
+    return httpx.Response(200, headers={"content-type": "application/json"}, content=json.dumps(body).encode())
+
+
 _FALSE_FLAGS = frozenset({"false", "0", "no", "off"})
 _TRUE_FLAGS = frozenset({"true", "1", "yes", "on"})
 
@@ -520,7 +548,9 @@ def create_app(
         Each upstream turn is fully buffered, so tool-call deltas never reach the client; the
         returned response is pre-read and carries only the final turn. Tool calls naming tools
         Strand does not own are passed through to the client untouched. After
-        MAX_TOOL_ITERATIONS tool rounds a last request is made with `tool_choice: none`.
+        MAX_TOOL_ITERATIONS tool rounds a last request keeps `tools` (Gemini validates tool turns
+        against the declarations), drops `tool_choice` and appends a synthesis instruction. An empty
+        completion with no tool calls is replaced by a clean fallback assistant reply.
         """
         roots = config.resolved_workspace_roots()
         convo = list(payload["messages"])
@@ -529,7 +559,9 @@ def create_app(
             body_payload = {**payload, "messages": convo}
             if guard:
                 logger.warning("Tool loop hit %d iterations; forcing a final answer", MAX_TOOL_ITERATIONS)
-                body_payload["tool_choice"] = "none"
+                # Keep `tools`: Gemini validates functionResponse turns against functionDeclarations.
+                body_payload.pop("tool_choice", None)
+                body_payload["messages"] = [*convo, {"role": "user", "content": GUARD_SYNTHESIS_PROMPT}]
             upstream = await post_upstream(body_payload, headers)
             if streaming and upstream.status_code < 400 and not guard:
                 body, live = await _buffer_until_decided(upstream)
@@ -541,14 +573,27 @@ def create_app(
                 finally:
                     await upstream.aclose()
             text, calls, extras = "", [], {}
-            if upstream.status_code < 400 and not guard:
+            if upstream.status_code < 400:
                 text, calls, extras = _parse_tool_calls(body, streaming)
-            if not calls or any(c["function"]["name"] not in _LOCAL_TOOL_NAMES for c in calls):
+            if guard or not calls or any(c["function"]["name"] not in _LOCAL_TOOL_NAMES for c in calls):
+                if upstream.status_code < 400 and not calls and not text.strip():
+                    logger.warning(
+                        "Upstream returned an empty completion (status=%d, tool rounds=%d, forced=%s)",
+                        upstream.status_code,
+                        round_no,
+                        guard,
+                    )
+                    return _fallback_response(streaming, payload.get("model"))
                 break
             logger.info("Executing %d local tool call(s) round=%d", len(calls), round_no + 1)
             convo.append({**extras, "role": "assistant", "content": text or None, "tool_calls": calls})
             images: list[dict[str, Any]] = []
             for call in calls:
+                logger.debug(
+                    "Local tool call: %s args=%s",
+                    call["function"]["name"],
+                    sanitize_text(call["function"]["arguments"] or "{}"),
+                )
                 tool_message, followup = await _run_tool_call_full(call, roots, redact)
                 convo.append(tool_message)
                 try:
