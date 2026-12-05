@@ -1029,7 +1029,8 @@ WORKSPACE_TOOLS: list[dict[str, Any]] = [
         "function": {
             "name": "read_file",
             "description": "Read a window of lines from a text file inside an approved workspace "
-            f"root. Max {MAX_READ_LINES} lines or {MAX_READ_BYTES} bytes per call." + SCOPE_NOTE,
+            f"root. Max {MAX_READ_LINES} lines or {MAX_READ_BYTES} bytes per call. "
+            "For large files (>16 KB), prefer grep_workspace to find a keyword or section before paginating." + SCOPE_NOTE,
             "parameters": {
                 "type": "object",
                 "properties": {

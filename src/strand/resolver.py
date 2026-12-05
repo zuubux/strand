@@ -835,6 +835,22 @@ class ContextResolver:
         """OBS-API-004: read-only enumeration; never touches the ledger or `touch_access`."""
         return await self.db.list_entities(archetype, min_confidence, sort, limit, offset, allow_private)
 
+    async def list_episodes(
+        self,
+        *,
+        query: str | None = None,
+        entity: str | None = None,
+        since_days: float | None = None,
+        limit: int = 20,
+        offset: int = 0,
+        allow_private: bool = False,
+    ) -> dict[str, Any]:
+        """OBS-API-005: read-only episode listing; never touches the ledger or `touch_access`."""
+        return await self.db.list_episodes(
+            query=query, entity=entity, since_days=since_days, limit=limit, offset=offset,
+            allow_private=allow_private,
+        )
+
     async def graph_stats(self, allow_private: bool = False) -> dict[str, Any]:
         """OBS-API-004: read-only graph totals; never touches the ledger or `touch_access`."""
         return await self.db.graph_stats(allow_private)

@@ -843,6 +843,97 @@ class DatabaseManager:
             "by_archetype": by_archetype,
         }
 
+    async def list_episodes(
+        self,
+        *,
+        query: str | None = None,
+        entity: str | None = None,
+        since_days: float | None = None,
+        limit: int = 20,
+        offset: int = 0,
+        allow_private: bool = False,
+    ) -> dict[str, Any]:
+        """OBS-API-005: read-only, newest-first page of episodes plus the pre-pagination total.
+
+        Fail-closed privacy: unless `allow_private`, an episode whose `extracted_entities` is not a
+        valid JSON array, or references any private entity (`PRIVATE_ENTITY_SQL`), is excluded.
+        `query` is a case-insensitive (SQLite `lower()`, ASCII) narrative substring; `entity`
+        matches a linked, visible entity's name, alias or numeric id. Never mutates anything
+        (no `touch_access`, no schema change).
+        """
+        query = (query or "").strip().lower() or None
+        entity = (entity or "").strip().lower() or None
+        arr = "CASE WHEN json_valid(ep.extracted_entities) AND json_type(ep.extracted_entities) = 'array' THEN ep.extracted_entities ELSE '[]' END"
+        aliases = (
+            "CASE WHEN json_valid(le.metadata) THEN CASE json_type(le.metadata, '$.aliases') "
+            "WHEN 'array' THEN json_extract(le.metadata, '$.aliases') "
+            "WHEN 'text' THEN json_array(json_extract(le.metadata, '$.aliases')) "
+            "ELSE '[]' END ELSE '[]' END"
+        )
+        where = (
+            "(:allow = 1 OR (json_valid(ep.extracted_entities) "
+            "AND json_type(ep.extracted_entities) = 'array' AND NOT EXISTS ("
+            f"SELECT 1 FROM json_each({arr}) AS j JOIN entities AS pe ON pe.id = j.value WHERE "
+            + PRIVATE_ENTITY_SQL.format(t="pe")
+            + "))) "
+            "AND (:q IS NULL OR instr(lower(ep.narrative), :q) > 0) "
+            "AND (:since IS NULL OR ep.timestamp >= :since) "
+            "AND (:ent IS NULL OR EXISTS ("
+            f"SELECT 1 FROM json_each({arr}) AS j2 JOIN entities AS le ON le.id = j2.value WHERE "
+            "(:allow = 1 OR NOT "
+            + PRIVATE_ENTITY_SQL.format(t="le")
+            + ") AND (lower(le.name) = :ent OR le.id = :eid OR EXISTS ("
+            f"SELECT 1 FROM json_each({aliases}) AS a WHERE lower(a.value) = :ent))))"
+        )
+        params: dict[str, Any] = {
+            "allow": int(allow_private),
+            "q": query,
+            "since": None if since_days is None else time.time() - since_days * 86400.0,
+            "ent": entity,
+            "eid": int(entity) if entity is not None and entity.isascii() and entity.isdigit() else None,
+        }
+        async with self.conn.execute(f"SELECT COUNT(*) FROM episodes AS ep WHERE {where}", params) as cur:
+            total = int((await cur.fetchone())[0])
+        sql = (
+            "SELECT ep.id, ep.timestamp, datetime(ep.timestamp, 'unixepoch') AS created_at, ep.session_id, "
+            "ep.narrative, ep.extracted_entities, ep.compacted_at FROM episodes AS ep "
+            f"WHERE {where} ORDER BY ep.timestamp DESC, ep.id DESC LIMIT :limit OFFSET :offset"
+        )
+        async with self.conn.execute(sql, {**params, "limit": limit, "offset": offset}) as cur:
+            rows = await cur.fetchall()
+        linked: list[list[int]] = []
+        for row in rows:
+            try:
+                raw = json.loads(row["extracted_entities"] or "[]")
+            except ValueError:
+                raw = []
+            ids = raw if isinstance(raw, list) else []
+            linked.append(list(dict.fromkeys(i for i in ids if isinstance(i, int) and not isinstance(i, bool))))
+        wanted = sorted({i for ids in linked for i in ids})
+        names: dict[int, dict[str, Any]] = {}
+        if wanted:
+            async with self.conn.execute(
+                "SELECT e.id, e.name, e.archetype FROM entities AS e "
+                "WHERE e.id IN (SELECT value FROM json_each(:ids)) AND (:allow = 1 OR NOT "
+                + PRIVATE_ENTITY_SQL.format(t="e")
+                + ")",
+                {"ids": json.dumps(wanted), "allow": int(allow_private)},
+            ) as cur:
+                names = {r["id"]: {"id": r["id"], "name": r["name"], "archetype": r["archetype"]} for r in await cur.fetchall()}
+        items = [
+            {
+                "id": row["id"],
+                "timestamp": float(row["timestamp"]),
+                "created_at": row["created_at"],
+                "session_id": row["session_id"],
+                "narrative": row["narrative"],
+                "entities": [names[i] for i in ids if i in names],
+                "compacted": row["compacted_at"] is not None,
+            }
+            for row, ids in zip(rows, linked)
+        ]
+        return {"episodes": items, "count": len(items), "total": total}
+
     async def touch_access(self, entity_ids: Sequence[int], edge_ids: Sequence[int]) -> None:
         """Reinforce facts: `access_count += 1` and `last_accessed_at = now` for the given ids.
 

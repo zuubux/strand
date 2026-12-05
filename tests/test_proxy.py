@@ -1,5 +1,6 @@
 import asyncio
 import json
+import time
 from contextlib import asynccontextmanager
 
 import httpx
@@ -1021,4 +1022,188 @@ def test_graph_endpoints_are_read_only_and_leak_nothing_on_error(tmp_path):
     for response in (a, b):
         assert response.status_code == 500
         assert "exploded" not in response.text and "p.db" not in response.text and "Traceback" not in response.text
+    assert seen == []
+
+
+# --- OBS-API-005: GET /v1/memory/episodes ------------------------------------------------------
+
+
+async def _episode_seed(db):
+    """Five episodes (oldest first): e1 Atlas, e2 Marcus+Atlas, e3 Vault (private), e4 none, e5 Marcus."""
+    atlas, marcus, vault = [await db._resolve_entity_id(n) for n in ("Atlas", "Marcus", "Vault")]
+    await db.conn.execute("UPDATE entities SET metadata = ? WHERE id = ?", ('{"aliases": ["Mark"]}', marcus))
+    ids = [
+        await db.record_episode("s1", "Atlas routing kickoff", [atlas]),
+        await db.record_episode("s1", "Marcus reviewed ATLAS plans", [marcus, atlas]),
+        await db.record_episode("s2", "Vault secret meeting", [vault, atlas]),
+        await db.record_episode("s2", "General chatter", []),
+        await db.record_episode("s3", "Marcus lunch", [marcus]),
+    ]
+    now = time.time()
+    for n, eid in enumerate(ids):  # e1 = 10 days old ... e5 = 6 days old
+        await db.conn.execute("UPDATE episodes SET timestamp = ? WHERE id = ?", (now - (10 - n) * 86400.0, eid))
+    await db.conn.execute("UPDATE episodes SET compacted_at = CURRENT_TIMESTAMP WHERE id = ?", (ids[0],))
+    await db.conn.commit()
+    return ids, atlas, marcus
+
+
+@asynccontextmanager
+async def _episode_client(tmp_path, **config_kwargs):
+    async with _probe_client(tmp_path, **config_kwargs) as (client, seen, db, resolver):
+        ids, atlas, marcus = await _episode_seed(db)
+        yield client, seen, db, resolver, ids, atlas, marcus
+
+
+def test_episodes_default_listing_newest_first_and_hides_private(tmp_path):
+    async def scenario():
+        async with _episode_client(tmp_path) as (client, seen, _, _, ids, atlas, marcus):
+            return await client.get("/v1/memory/episodes"), seen, ids, atlas, marcus
+
+    response, seen, ids, atlas, marcus = run(scenario())
+    assert response.status_code == 200
+    data = response.json()
+    assert [e["id"] for e in data["episodes"]] == [ids[4], ids[3], ids[1], ids[0]]
+    assert data["count"] == 4 and data["total"] == 4
+    by_id = {e["id"]: e for e in data["episodes"]}
+    first = by_id[ids[0]]
+    assert set(first) == {"id", "timestamp", "created_at", "session_id", "narrative", "entities", "compacted"}
+    assert isinstance(first["timestamp"], float) and len(first["created_at"]) == 19
+    assert first["compacted"] is True and by_id[ids[1]]["compacted"] is False
+    assert first["entities"] == [{"id": atlas, "name": "Atlas", "archetype": "project"}]
+    assert [x["id"] for x in by_id[ids[1]]["entities"]] == [marcus, atlas]
+    assert by_id[ids[3]]["entities"] == []
+    assert "Vault" not in response.text and seen == []
+
+
+def test_episodes_private_revealed_only_with_header(tmp_path):
+    async def scenario():
+        async with _episode_client(tmp_path) as (client, _, _, _, ids, *_):
+            h = {"X-Strand-Allow-Private": "true"}
+            return (await client.get("/v1/memory/episodes", headers=h)).json(), (
+                await client.get("/v1/memory/episodes", headers={"X-Strand-Allow-Private": "1"})
+            ).json(), ids
+
+    allowed, falsy, ids = run(scenario())
+    assert allowed["total"] == 5 and ids[2] in [e["id"] for e in allowed["episodes"]]
+    assert "Vault" in json.dumps(allowed)
+    assert falsy["total"] == 4
+
+
+def test_episodes_query_entity_since_and_pagination(tmp_path):
+    async def scenario():
+        async with _episode_client(tmp_path) as (client, _, _, _, ids, atlas, marcus):
+            g = client.get
+            u = "/v1/memory/episodes"
+            return ids, atlas, {
+                "q": (await g(u, params={"query": "  atlas "})).json(),
+                "q_blank": (await g(u, params={"query": "   "})).json(),
+                "q_private": (await g(u, params={"query": "vault"})).json(),
+                "name": (await g(u, params={"entity": "MARCUS"})).json(),
+                "alias": (await g(u, params={"entity": "mark"})).json(),
+                "id": (await g(u, params={"entity": str(atlas)})).json(),
+                "none": (await g(u, params={"entity": "Nobody"})).json(),
+                "vault": (await g(u, params={"entity": "Vault"})).json(),
+                "since": (await g(u, params={"since_days": "7.5"})).json(),
+                "since_frac": (await g(u, params={"since_days": "0.5"})).json(),
+                "combo": (await g(u, params={"entity": "Marcus", "query": "lunch"})).json(),
+                "page": (await g(u, params={"limit": 2, "offset": 1})).json(),
+                "past": (await g(u, params={"offset": 50})).json(),
+                "clamp0": (await g(u, params={"limit": 0})).json(),
+                "clamp_hi": (await g(u, params={"limit": 999})).json(),
+            }
+
+    ids, atlas, r = run(scenario())
+
+    def got(key):
+        return [e["id"] for e in r[key]["episodes"]]
+
+    assert got("q") == [ids[1], ids[0]] and r["q_blank"]["total"] == 4
+    assert r["q_private"]["total"] == 0
+    assert got("name") == [ids[4], ids[1]] and got("alias") == [ids[4], ids[1]]
+    assert got("id") == [ids[1], ids[0]]  # private episode e3 also links Atlas but stays hidden
+    assert r["none"]["total"] == 0 and r["vault"]["total"] == 0
+    assert got("since") == [ids[4], ids[3]] and r["since_frac"]["total"] == 0
+    assert got("combo") == [ids[4]]
+    assert got("page") == [ids[3], ids[1]] and r["page"]["count"] == 2 and r["page"]["total"] == 4
+    assert r["past"]["count"] == 0 and r["past"]["total"] == 4
+    assert r["clamp0"]["count"] == 1 and r["clamp_hi"]["count"] == 4
+
+
+def test_episodes_entity_filter_never_matches_private_link_in_visible_episode(tmp_path):
+    async def scenario():
+        async with _episode_client(tmp_path) as (client, _, db, _, ids, atlas, _m):
+            vault = await db._resolve_entity_id("Vault")
+            h = {"X-Strand-Allow-Private": "true"}
+            return ids, (await client.get("/v1/memory/episodes", params={"entity": str(vault)}, headers=h)).json()
+
+    ids, data = run(scenario())
+    assert [e["id"] for e in data["episodes"]] == [ids[2]]
+
+
+def test_episodes_malformed_extracted_entities_fail_closed(tmp_path):
+    async def scenario():
+        async with _episode_client(tmp_path) as (client, _, db, _, ids, *_):
+            await db.conn.execute("UPDATE episodes SET extracted_entities = 'not json' WHERE id = ?", (ids[3],))
+            await db.conn.commit()
+            return ids, (await client.get("/v1/memory/episodes")).json(), (
+                await client.get("/v1/memory/episodes", headers={"X-Strand-Allow-Private": "true"})
+            ).json()
+
+    ids, default, allowed = run(scenario())
+    assert ids[3] not in [e["id"] for e in default["episodes"]]
+    assert ids[3] in [e["id"] for e in allowed["episodes"]]
+    assert [e for e in allowed["episodes"] if e["id"] == ids[3]][0]["entities"] == []
+
+
+def test_episodes_invalid_params_return_400(tmp_path):
+    async def scenario():
+        async with _episode_client(tmp_path) as (client, *_):
+            bad = [
+                {"since_days": "0"}, {"since_days": "-1"}, {"since_days": "nan"}, {"since_days": "inf"},
+                {"since_days": "x"}, {"offset": "-1"}, {"offset": "x"}, {"limit": "abc"}, {"limit": "1.5"},
+            ]
+            return [(await client.get("/v1/memory/episodes", params=p)).status_code for p in bad]
+
+    assert run(scenario()) == [400] * 9
+
+
+def test_episodes_require_bearer_when_api_key_set(tmp_path):
+    async def scenario():
+        async with _episode_client(tmp_path, api_key="secret") as (client, *_):
+            path = "/v1/memory/episodes"
+            return [
+                (await client.get(path)).status_code,
+                (await client.get(path, headers={"Authorization": "Bearer wrong"})).status_code,
+                (await client.get(path, headers={"Authorization": "Bearer secret"})).status_code,
+            ]
+
+    assert run(scenario()) == [401, 401, 200]
+
+
+def test_episodes_are_read_only_and_leak_nothing_on_error(tmp_path):
+    async def snapshot(db):
+        async with db.conn.execute(
+            "SELECT (SELECT SUM(access_count) FROM entities), (SELECT COUNT(last_accessed_at) FROM entities), "
+            "(SELECT SUM(access_count) FROM edges), (SELECT COUNT(last_accessed_at) FROM edges), "
+            "(SELECT COUNT(*) FROM episodes), (SELECT COUNT(compacted_at) FROM episodes)"
+        ) as cur:
+            return tuple(await cur.fetchone())
+
+    async def scenario():
+        async with _episode_client(tmp_path) as (client, seen, db, resolver, *_):
+            before = await snapshot(db)
+            for _ in range(3):
+                assert (await client.get("/v1/memory/episodes", params={"entity": "Marcus"})).status_code == 200
+            assert await snapshot(db) == before and before[0] == 0
+            assert len(resolver.ledger) == 0
+
+            async def boom(*_a, **_k):
+                raise RuntimeError(f"sqlite at {tmp_path}/p.db exploded")
+
+            resolver.db.list_episodes = boom
+            return await client.get("/v1/memory/episodes"), seen
+
+    response, seen = run(scenario())
+    assert response.status_code == 500 and response.json()["error"]["type"] == "episodes_error"
+    assert "exploded" not in response.text and "p.db" not in response.text and "Traceback" not in response.text
     assert seen == []

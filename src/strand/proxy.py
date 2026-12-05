@@ -709,6 +709,42 @@ def create_app(
             return _error(500, "Memory entities listing failed", "entities_error")
         return JSONResponse({"entities": entities, "count": len(entities), "total": total})
 
+    @app.get("/v1/memory/episodes")
+    async def memory_episodes(request: Request) -> Response:
+        """OBS-API-005: read-only episode listing; no ledger or access mutation."""
+        q = request.query_params
+        bad = "invalid_request_error"
+        since_days: float | None = None
+        if "since_days" in q:
+            try:
+                since_days = float(q["since_days"])
+            except ValueError:
+                return _error(400, "'since_days' must be a number", bad)
+            if not math.isfinite(since_days) or since_days <= 0:
+                return _error(400, "'since_days' must be a finite number > 0", bad)
+        try:
+            limit = int(q["limit"]) if "limit" in q else DEFAULT_ENTITIES_LIMIT
+            offset = int(q["offset"]) if "offset" in q else 0
+        except ValueError:
+            return _error(400, "'limit' and 'offset' must be integers", bad)
+        limit = max(1, min(MAX_ENTITIES_LIMIT, limit))
+        if offset < 0:
+            return _error(400, "'offset' must be >= 0", bad)
+        allow_private = request.headers.get("x-strand-allow-private", "").strip().lower() == "true"
+        try:
+            result = await resolver.list_episodes(
+                query=(q.get("query") or "").strip() or None,
+                entity=(q.get("entity") or "").strip() or None,
+                since_days=since_days,
+                limit=limit,
+                offset=offset,
+                allow_private=allow_private,
+            )
+        except Exception:  # noqa: BLE001 - fail closed, never leak a traceback or SQLite internals
+            logger.error("Memory episodes listing failed", exc_info=True)
+            return _error(500, "Memory episodes listing failed", "episodes_error")
+        return JSONResponse(result)
+
     @app.get("/v1/memory/stats")
     async def memory_stats(request: Request) -> Response:
         """OBS-API-004: read-only graph totals; no ledger or access mutation."""
