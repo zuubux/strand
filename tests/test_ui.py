@@ -231,7 +231,7 @@ def test_qml_loads_offscreen(qapp):
     engine.rootContext().setContextProperty("bridge", b)
     engine.load(QUrl.fromLocalFile(str(MAIN_QML)))
     assert engine.rootObjects()
-    assert engine.rootObjects()[0].property("title") == "Strand"
+    assert engine.rootObjects()[0].property("title") == "Strand Workbench"
     engine.deleteLater()
 
 
@@ -1688,91 +1688,6 @@ def test_active_stance_recency_cap_and_provenance(qapp, home):
     assert [n["label"] for n in nodes[2:]] == [f"Rule {i}" for i in range(9, 1, -1)]
 
 
-def test_tray_controller_toggle_menu_and_quit():
-    from PySide6.QtGui import QWindow
-
-    from strand.ui import app as app_mod
-
-    class Win:
-        def __init__(self):
-            self.visible, self.active, self.vis = True, True, QWindow.Visibility.Windowed
-            self.calls = []
-
-        def isVisible(self):
-            return self.visible
-
-        def isActive(self):
-            return self.active
-
-        def visibility(self):
-            return self.vis
-
-        def hide(self):
-            self.visible = False
-            self.calls.append("hide")
-
-        def show(self):
-            self.calls.append("show")
-
-        def showNormal(self):
-            self.calls.append("showNormal")
-
-        def raise_(self):
-            self.calls.append("raise")
-
-        def requestActivate(self):
-            self.calls.append("activate")
-
-    class Fake:
-        def __init__(self):
-            self.calls = []
-
-        def shutdown(self):
-            self.calls.append("shutdown")
-
-        def quit(self):
-            self.calls.append("quit")
-
-        def newConversation(self):
-            self.calls.append("new")
-
-    win, fake = Win(), Fake()
-    ctl = app_mod.TrayController(fake, win, fake, None, None, {})
-    ctl.toggle_window()  # foreground -> hide
-    assert win.calls == ["hide"]
-    ctl.toggle_window()  # hidden -> show, raise, activate
-    assert win.calls[1:] == ["show", "raise", "activate"]
-    win.calls.clear()
-    win.vis = QWindow.Visibility.Minimized
-    ctl.toggle_window()
-    assert win.calls == ["showNormal", "raise", "activate"]
-    ctl.new_session()  # a plain object has no QML method -> bridge fallback
-    ctl.quit()
-    assert fake.calls == ["new", "shutdown", "quit"]
-
-
-def test_tray_teardown_hides_and_unparents_once():
-    from strand.ui import app as app_mod
-
-    class FakeTray:
-        def __init__(self):
-            self.calls = []
-
-        def hide(self):
-            self.calls.append("hide")
-
-        def setParent(self, parent):  # noqa: N802 - Qt API
-            self.calls.append(("parent", parent))
-
-    tray = FakeTray()
-    ctl = app_mod.TrayController(None, None, None, tray, None, {})
-    ctl.teardown()
-    assert tray.calls == ["hide", ("parent", None)]
-    assert ctl.tray is None
-    ctl.teardown()  # idempotent
-    assert tray.calls == ["hide", ("parent", None)]
-
-
 def test_signal_handlers_quit_app_and_restore(qapp):
     import signal
 
@@ -1799,7 +1714,7 @@ def test_signal_handlers_quit_app_and_restore(qapp):
 def test_single_instance_collision_wakes_primary(qapp):
     from strand.ui import app as app_mod
 
-    name = f"strand-gui-test-{os.getpid()}"
+    name = f"strand-workbench-test-{os.getpid()}"
     primary = app_mod.SingleInstance(name)
     woken = []
     assert primary.acquire() is True

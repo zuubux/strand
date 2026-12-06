@@ -381,7 +381,7 @@ This document tracks real-world friction points, visual bugs, design observation
 - **Tests:** `tests/test_proxy_tools.py` (`test_loop_guard_*`) assert 9 upstream requests and that the last omits `tools` and `tool_choice`. No schema change; tool buffers never reach `memory.db`.
 
 ## OBS-API-GEMINI-GUARD: Empty forced synthesis on Gemini's OpenAI-compatible endpoint
-- **Symptom:** After the tool loop hit `MAX_TOOL_ITERATIONS`, `strand-gui` showed "No response returned by upstream model." Stripping `tools` from the terminal `guard` request while `role: "tool"` messages were present made `generativelanguage.googleapis.com/v1beta/openai` return an empty 0-token completion. Separately, an empty completion from any model was relayed as an empty body.
+- **Symptom:** After the tool loop hit `MAX_TOOL_ITERATIONS`, `strand-workbench` showed "No response returned by upstream model." Stripping `tools` from the terminal `guard` request while `role: "tool"` messages were present made `generativelanguage.googleapis.com/v1beta/openai` return an empty 0-token completion. Separately, an empty completion from any model was relayed as an empty body.
 - **Status:** Resolved.
 - **Resolution:** The `guard` pass keeps `tools`, drops `tool_choice` and appends a user turn instructing a direct answer without tools. An empty completion with no tool calls now yields a clean fallback assistant message (SSE or JSON) explaining the step limit was reached without a summary. Local tool names and redacted arguments log at `DEBUG` only.
 - **Tests:** `tests/test_proxy_tools.py` (`test_loop_guard_*`, `test_guard_empty_final_answer_streams_fallback_sse`) assert `tools` stays, the instruction is the last message, and the fallback is returned. No schema change; tool buffers never reach `memory.db`.
@@ -391,3 +391,8 @@ This document tracks real-world friction points, visual bugs, design observation
 - **Status:** Resolved.
 - **Resolution:** `Bridge.saveConfig` now refreshes its in-memory config and re-resolves the session model through `setModel(resolve_model(..., explicit=self._explicit_model))` when `model_default` was saved, emitting `modelChanged` only if the name changed. A constructor `model=` or `$STRAND_UI_MODEL` still pins the session. The atomic `0600` write is unchanged; no schema change.
 - **Tests:** `tests/test_ui.py::test_save_config_model_default_syncs_live_model` covers the update, the signal, no emit when unchanged, and both override cases.
+
+### `OBS-PKG-SPLIT-001`: `strand` Name Collision Between Core CLI and Desktop Shell — **Resolved**
+* **Component:** `pyproject.toml`, `src/strand/cli.py`, `src/strand/ui/app.py`, `packaging/`, `scripts/`
+* **Symptom:** This package installed `~/.local/bin/strand` and `strand-gui`, colliding with the user-facing `strand` front door planned for `strand-splice`.
+* **Resolution:** Console scripts are now `strand-core` and `strand-workbench`. `argparse` `prog` is `strand-core`; the workbench window, application name, desktop file name and `StartupWMClass` are `Strand Workbench` / `strand-workbench`; the workbench has no system tray (the tray belongs to `strand-splice`). `packaging/desktop/strand-workbench.desktop` replaces `strand.desktop`, the installer removes the legacy launcher, and `scripts/strand` became `scripts/strand-core`. Systemd unit name, socket path, XDG directories and DB schema are unchanged. Existing installs must re-run `scripts/install.sh`; the unit `ExecStart` is rewritten.

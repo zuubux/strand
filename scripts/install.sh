@@ -68,11 +68,13 @@ else
     pipx install --force .
 fi
 BIN_DIR="$HOME/.local/bin"
-[ -x "$BIN_DIR/strand" ] || die "$BIN_DIR/strand missing after install. Check 'pipx ensurepath'."
+[ -x "$BIN_DIR/strand-core" ] || die "$BIN_DIR/strand-core missing after install. Check 'pipx ensurepath'."
 
 # --- Desktop assets ---------------------------------------------------------
 info "Installing desktop entry and icon"
-install -m 0644 "$REPO_DIR/packaging/desktop/strand.desktop" "$HOME/.local/share/applications/strand.desktop"
+# Drop the legacy launcher this package used to own (`strand` is reserved for strand-splice).
+rm -f "$HOME/.local/share/applications/strand.desktop"
+install -m 0644 "$REPO_DIR/packaging/desktop/strand-workbench.desktop" "$HOME/.local/share/applications/strand-workbench.desktop"
 install -m 0644 "$REPO_DIR/packaging/icons/strand.svg" "$HOME/.local/share/icons/hicolor/scalable/apps/strand.svg"
 
 info "Updating desktop & icon caches..."
@@ -91,7 +93,7 @@ fi
 info "Installing systemd user service"
 UNIT="$HOME/.config/systemd/user/strand.service"
 cp "$REPO_DIR/packaging/systemd/strand.service" "$UNIT"
-sed -i 's|^ExecStart=.*|ExecStart=%h/.local/bin/strand daemon|' "$UNIT"
+sed -i 's|^ExecStart=.*|ExecStart=%h/.local/bin/strand-core daemon|' "$UNIT"
 chmod 0644 "$UNIT"
 systemctl --user daemon-reload
 systemctl --user enable --now strand
@@ -122,11 +124,11 @@ if ! HF_HUB_DISABLE_IMPLICIT_TOKEN=1 HF_HUB_ENABLE_HF_TRANSFER=0 "$PIPX_VENVS/st
     echo "warning: embedding warm-up failed (offline?). Strand falls back to lexical matching; re-run later." >&2
 fi
 
-info "Running strand doctor"
-"$BIN_DIR/strand" doctor || echo "warning: strand doctor reported problems; see output above." >&2
+info "Running strand-core doctor"
+"$BIN_DIR/strand-core" doctor || echo "warning: strand-core doctor reported problems; see output above." >&2
 
 case ":$PATH:" in
     *":$BIN_DIR:"*) ;;
     *) echo "note: $BIN_DIR is not on PATH; run 'pipx ensurepath' and restart your shell." ;;
 esac
-info "Done. Try: strand chat   |   strand-gui"
+info "Done. Try: strand-core chat   |   strand-workbench"

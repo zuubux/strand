@@ -11,16 +11,8 @@ ApplicationWindow {
     height: 1020
     minimumWidth: 420
     minimumHeight: 360
-    title: "Strand"
+    title: "Strand Workbench"
 
-    // Set by app.install_tray when a system tray exists: the titlebar close hides to tray.
-    property bool hideOnClose: false
-    onClosing: function(close) {
-        if (hideOnClose) {
-            close.accepted = false
-            root.hide()
-        }
-    }
     color: Theme.canvasBackground
 
     // Backwards-compatible aliases: every value lives in the Theme singleton (Theme.qml).

@@ -19,8 +19,8 @@ if [ "$(id -u)" -eq 0 ]; then
     exit 1
 fi
 
-echo "==> Terminating running strand-gui instances..."
-pkill -u "$USER" -f "strand-gui" 2>/dev/null || true
+echo "==> Terminating running strand-workbench instances..."
+pkill -u "$USER" -f "strand-workbench" 2>/dev/null || true
 
 info "Stopping systemd user service"
 systemctl --user stop strand 2>/dev/null || true
@@ -37,7 +37,8 @@ else
 fi
 
 info "Removing desktop entry and icon"
-rm -f "$HOME/.local/share/applications/strand.desktop"
+rm -f "$HOME/.local/share/applications/strand-workbench.desktop"
+rm -f "$HOME/.local/share/applications/strand.desktop"  # legacy launcher from earlier releases
 rm -f "$HOME/.local/share/icons/hicolor/scalable/apps/strand.svg"
 
 info "Updating desktop & icon caches..."

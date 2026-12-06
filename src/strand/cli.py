@@ -592,7 +592,7 @@ def run_chat(args: argparse.Namespace, client: httpx.Client, config, read=input)
     session_id = f"cli-{uuid.uuid4().hex[:12]}"
     history: list[dict[str, str]] = []
     interrupts = 0
-    print(f"strand chat: model {model}, session {session_id}. /help for commands.")
+    print(f"strand-core chat: model {model}, session {session_id}. /help for commands.")
     while True:
         try:
             line = read("you> ").strip()
@@ -701,7 +701,7 @@ def _positive(value: str) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="strand", description="Inspect and administer Strand memory.")
+    parser = argparse.ArgumentParser(prog="strand-core", description="Inspect and administer Strand memory.")
     parser.add_argument("--db", help="database path (default: $STRAND_DB_PATH or ~/.config/strand/memory.db)")
     sub = parser.add_subparsers(dest="command", required=True)
 

@@ -42,8 +42,8 @@ Repository = "https://github.com/zuubux/strand"
 Issues = "https://github.com/zuubux/strand/issues"
 
 [project.scripts]
-strand = "strand.cli:main"
-strand-gui = "strand.ui.app:main"
+strand-core = "strand.cli:main"
+strand-workbench = "strand.ui.app:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

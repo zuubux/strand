@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Strand Workbench
+GenericName=Working Memory Console
+Comment=Diagnostics and chat workbench for Strand Core
+Exec=strand-workbench
+Icon=strand
+Terminal=false
+Categories=Development;Utility;
+Keywords=ai;llm;memory;context;diagnostics;
+StartupWMClass=strand-workbench
+StartupNotify=true

@@ -20,7 +20,7 @@ Strand is a background service for Linux. It runs on your machine and sits betwe
 
 - **Systemd user daemon** (`Type=notify`). It starts with your session and needs no root.
 - **Local UNIX domain socket** at `$XDG_RUNTIME_DIR/strand/strand.sock` (directory `0700`, socket `0600`). Loopback TCP at `127.0.0.1:8088` is the fallback.
-- **KDE/Wayland GUI companion** (`strand-gui`) with keyboard shortcuts.
+- **KDE/Wayland GUI companion** (`strand-workbench`) with keyboard shortcuts.
 - **No external database server.** SQLite in WAL mode plus [`sqlite-vec`](https://github.com/asg017/sqlite-vec). Memory is stored as entities, edges and episodes. No Docker.
 - **Fail-closed privacy.** Entities marked private are never injected unless a request explicitly opts in with `X-Strand-Allow-Private`. Corrupt metadata is treated as private. No telemetry.
 
@@ -29,8 +29,8 @@ Strand is a background service for Linux. It runs on your machine and sits betwe
 ```mermaid
 flowchart TD
     subgraph Client ["Desktop Workspace"]
-        GUI["strand-gui (Qt Quick / Wayland)"]
-        CLI["strand chat / CLI"]
+        GUI["strand-workbench (Qt Quick / Wayland)"]
+        CLI["strand-core chat / CLI"]
     end
 
     subgraph Daemon ["Strand Daemon (:systemd --user)"]
@@ -69,19 +69,21 @@ flowchart TD
 pipx install .
 ```
 
-Running `./scripts/install.sh` without `--editable` does a regular pipx install. The script also sets up the desktop entry, icon, systemd user service and embedding model, then runs `strand doctor`. It refuses to run as root and is safe to re-run. Without systemd, run the daemon in the foreground with `strand daemon --diag`.
+Running `./scripts/install.sh` without `--editable` does a regular pipx install. The script also sets up the desktop entry, icon, systemd user service and embedding model, then runs `strand-core doctor`. It refuses to run as root and is safe to re-run. Without systemd, run the daemon in the foreground with `strand-core daemon --diag`.
 
 ### Use
 
+This repository ships two entrypoints: `strand-core` (daemon and operator CLI) and `strand-workbench` (window-only reference UI). The bare `strand` command and the system tray are reserved for the `strand-splice` desktop shell, so nothing here installs `~/.local/bin/strand`.
+
 ```bash
-strand doctor    # check the install, service, socket and database
-strand chat      # interactive terminal chat
-strand-gui       # desktop chat window
+strand-core doctor       # check the install, service, socket and database
+strand-core chat         # interactive terminal chat
+strand-workbench         # reference diagnostics and chat window (no tray)
 ```
 
-In `strand chat`: `/help`, `/new`, `/private on|off`, `/stats`, `exit`. `Ctrl+C` aborts the current reply. In `strand-gui`: `Ctrl+L` new session, `Ctrl+D` diagnostics, `Esc` abort.
+In `strand-core chat`: `/help`, `/new`, `/private on|off`, `/stats`, `exit`. `Ctrl+C` aborts the current reply. In `strand-workbench`: `Ctrl+L` new session, `Ctrl+D` diagnostics, `Esc` abort.
 
-Maintenance commands that work directly on the database (the daemon need not be running): `strand stats | list | inspect | drop | prune-stale | prune-decayed | embed-backfill | compact | config | logs`.
+Maintenance commands that work directly on the database (the daemon need not be running): `strand-core stats | list | inspect | drop | prune-stale | prune-decayed | embed-backfill | compact | config | logs`.
 
 ### Uninstall
 
