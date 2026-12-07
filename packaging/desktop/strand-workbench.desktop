@@ -10,3 +10,4 @@ Categories=Development;Utility;
 Keywords=ai;llm;memory;context;diagnostics;
 StartupWMClass=strand-workbench
 StartupNotify=true
+NoDisplay=true

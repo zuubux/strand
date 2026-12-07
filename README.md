@@ -73,7 +73,7 @@ Running `./scripts/install.sh` without `--editable` does a regular pipx install.
 
 ### Use
 
-This repository ships two entrypoints: `strand-core` (daemon and operator CLI) and `strand-workbench` (window-only reference UI). The bare `strand` command and the system tray are reserved for the `strand-splice` desktop shell, so nothing here installs `~/.local/bin/strand`.
+This repository ships two entrypoints: `strand-core` (daemon and operator CLI) and `strand-workbench` (window-only reference UI). The bare `strand` command and the system tray are reserved for the `strand-splice` desktop shell, so nothing here installs `~/.local/bin/strand`. The installed `strand-workbench.desktop` sets `NoDisplay=true`, so `strand` (from `strand-splice`) is the sole visible Strand menu entry; the workbench is still launched via `strand` (Open Workbench) or `strand-workbench`.
 
 ```bash
 strand-core doctor       # check the install, service, socket and database
