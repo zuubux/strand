@@ -1,19 +1,41 @@
 #!/usr/bin/env bash
 # Strand automated per-user installer (idempotent, no root).
-# Usage: ./scripts/install.sh [--editable]
+# Usage: ./scripts/install.sh [--editable] [--core-only] [--splice-dir PATH]
+# Default: full suite (strand-core, strand-workbench and the strand-splice desktop shell).
 set -euo pipefail
 
 EDITABLE=0
-for arg in "$@"; do
-    case "$arg" in
+CORE_ONLY=0
+SPLICE_DIR=""
+SPLICE_URL="https://github.com/zuubux/strand-splice.git"
+usage() { echo "Usage: $0 [--editable] [--core-only] [--splice-dir PATH]"; }
+while [ $# -gt 0 ]; do
+    case "$1" in
         --editable) EDITABLE=1 ;;
-        -h|--help) echo "Usage: $0 [--editable]"; exit 0 ;;
-        *) echo "error: unknown argument: $arg" >&2; exit 2 ;;
+        --core-only) CORE_ONLY=1 ;;
+        --splice-dir)
+            [ $# -ge 2 ] || { echo "error: --splice-dir requires a path" >&2; exit 2; }
+            SPLICE_DIR="$2"; shift ;;
+        --splice-dir=*) SPLICE_DIR="${1#--splice-dir=}" ;;
+        -h|--help) usage; exit 0 ;;
+        *) echo "error: unknown argument: $1" >&2; exit 2 ;;
     esac
+    shift
 done
 
 info() { printf '==> %s\n' "$*"; }
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
+
+refresh_caches() {
+    info "Updating desktop & icon caches..."
+    update-desktop-database "$HOME/.local/share/applications" 2>/dev/null || true
+    gtk-update-icon-cache -f -t "$HOME/.local/share/icons/hicolor" 2>/dev/null || true
+    if command -v kbuildsycoca6 >/dev/null 2>&1; then
+        kbuildsycoca6 --noincremental >/dev/null 2>&1 || kbuildsycoca6 >/dev/null 2>&1 || true
+    elif command -v kbuildsycoca5 >/dev/null 2>&1; then
+        kbuildsycoca5 --noincremental >/dev/null 2>&1 || kbuildsycoca5 >/dev/null 2>&1 || true
+    fi
+}
 
 # --- Root guard -------------------------------------------------------------
 if [ "$(id -u)" -eq 0 ]; then
@@ -22,6 +44,22 @@ fi
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 [ -f "$REPO_DIR/pyproject.toml" ] || die "pyproject.toml not found in $REPO_DIR"
+
+TMP_DIR=""
+cleanup() { [ -z "$TMP_DIR" ] || rm -rf "$TMP_DIR"; }
+trap cleanup EXIT
+
+# --- Locate strand-splice (full suite) ---------------------------------------
+if [ "$CORE_ONLY" -eq 0 ]; then
+    if [ -n "$SPLICE_DIR" ]; then
+        [ -f "$SPLICE_DIR/pyproject.toml" ] || die "--splice-dir '$SPLICE_DIR' has no pyproject.toml."
+    elif [ -f "$REPO_DIR/../strand-splice/pyproject.toml" ]; then
+        SPLICE_DIR="$REPO_DIR/../strand-splice"
+    elif [ "$EDITABLE" -eq 1 ]; then
+        die "no local strand-splice checkout found at $REPO_DIR/../strand-splice. An --editable install needs one: re-run with --splice-dir <path>, or use --core-only."
+    fi
+    [ -z "$SPLICE_DIR" ] || SPLICE_DIR="$(cd "$SPLICE_DIR" && pwd)"
+fi
 
 # --- Prerequisites ----------------------------------------------------------
 info "Checking prerequisites"
@@ -77,15 +115,7 @@ rm -f "$HOME/.local/share/applications/strand.desktop"
 install -m 0644 "$REPO_DIR/packaging/desktop/strand-workbench.desktop" "$HOME/.local/share/applications/strand-workbench.desktop"
 install -m 0644 "$REPO_DIR/packaging/icons/strand.svg" "$HOME/.local/share/icons/hicolor/scalable/apps/strand.svg"
 
-info "Updating desktop & icon caches..."
-update-desktop-database "$HOME/.local/share/applications" 2>/dev/null || true
-gtk-update-icon-cache -f -t "$HOME/.local/share/icons/hicolor" 2>/dev/null || true
-
-if command -v kbuildsycoca6 >/dev/null 2>&1; then
-    kbuildsycoca6 --noincremental >/dev/null 2>&1 || kbuildsycoca6 >/dev/null 2>&1 || true
-elif command -v kbuildsycoca5 >/dev/null 2>&1; then
-    kbuildsycoca5 --noincremental >/dev/null 2>&1 || kbuildsycoca5 >/dev/null 2>&1 || true
-fi
+refresh_caches
 
 # --- systemd user service ---------------------------------------------------
 # The packaged unit runs `/usr/bin/env python3 -m strand.daemon`, which cannot
@@ -127,8 +157,33 @@ fi
 info "Running strand-core doctor"
 "$BIN_DIR/strand-core" doctor || echo "warning: strand-core doctor reported problems; see output above." >&2
 
+# --- strand-splice (desktop shell & tray) -----------------------------------
+if [ "$CORE_ONLY" -eq 0 ]; then
+    if [ -z "$SPLICE_DIR" ]; then
+        command -v git >/dev/null 2>&1 || die "git not found; needed to clone strand-splice. Install git or pass --splice-dir / --core-only."
+        TMP_DIR="$(mktemp -d)"
+        info "Cloning strand-splice from $SPLICE_URL"
+        git clone --depth 1 "$SPLICE_URL" "$TMP_DIR/strand-splice" || die "failed to clone strand-splice."
+        SPLICE_DIR="$TMP_DIR/strand-splice"
+    fi
+    info "Installing strand-splice[ui] via pipx"
+    if [ "$EDITABLE" -eq 1 ]; then
+        pipx install --force --editable "$SPLICE_DIR[ui]"
+    else
+        pipx install --force "$SPLICE_DIR[ui]"
+    fi
+    info "Installing strand desktop launcher and icon"
+    install -m 0644 "$SPLICE_DIR/packaging/desktop/strand.desktop" "$HOME/.local/share/applications/strand.desktop"
+    install -m 0644 "$SPLICE_DIR/packaging/icons/strand.svg" "$HOME/.local/share/icons/hicolor/scalable/apps/strand.svg"
+    refresh_caches
+fi
+
 case ":$PATH:" in
     *":$BIN_DIR:"*) ;;
     *) echo "note: $BIN_DIR is not on PATH; run 'pipx ensurepath' and restart your shell." ;;
 esac
-info "Done. Try: strand-core chat   |   strand-workbench"
+if [ "$CORE_ONLY" -eq 1 ]; then
+    info "Done (core only). Try: strand-core chat   |   strand-workbench"
+else
+    info "Done. Try: strand (desktop app & tray)   |   strand-core chat   |   strand-workbench"
+fi

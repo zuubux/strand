@@ -22,6 +22,14 @@ fi
 echo "==> Terminating running strand-workbench instances..."
 pkill -u "$USER" -f "strand-workbench" 2>/dev/null || true
 
+info "Removing strand-splice desktop shell"
+pkill -u "$USER" -f "strand_splice.ui.app" 2>/dev/null || true
+pkill -u "$USER" -x "strand" 2>/dev/null || true
+if command -v pipx >/dev/null 2>&1; then
+    pipx uninstall strand-splice 2>/dev/null || true
+fi
+rm -f "$HOME/.local/share/applications/strand.desktop" "$HOME/.config/autostart/strand.desktop"
+
 info "Stopping systemd user service"
 systemctl --user stop strand 2>/dev/null || true
 systemctl --user disable strand 2>/dev/null || true
@@ -53,7 +61,7 @@ fi
 
 if [ "$PURGE" -eq 1 ]; then
     info "Purging configuration, data and cache (including memory.db)"
-    rm -rf "$HOME/.config/strand" "$HOME/.local/share/strand" "$HOME/.cache/strand"
+    rm -rf "$HOME/.config/strand" "$HOME/.local/share/strand" "$HOME/.cache/strand" "$HOME/.config/strand-splice"
 else
     info "Preserved your memory graph (memory.db) and config. Re-run with --purge to delete"
     echo "    $HOME/.config/strand, $HOME/.local/share/strand, $HOME/.cache/strand"

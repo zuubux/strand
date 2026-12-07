@@ -64,16 +64,22 @@ flowchart TD
 ### Install
 
 ```bash
-./scripts/install.sh --editable    # editable install, good for development
-# or
-pipx install .
+git clone https://github.com/zuubux/strand.git && cd strand && ./scripts/install.sh
 ```
 
-Running `./scripts/install.sh` without `--editable` does a regular pipx install. The script also sets up the desktop entry, icon, systemd user service and embedding model, then runs `strand-core doctor`. It refuses to run as root and is safe to re-run. Without systemd, run the daemon in the foreground with `strand-core daemon --diag`.
+The default is a **full-suite** install: `strand-core` (daemon and CLI), `strand-workbench`, and the `strand` desktop app and tray from [`strand-splice`](https://github.com/zuubux/strand-splice). `install.sh` uses a sibling `../strand-splice` checkout (or `--splice-dir PATH`) when present and otherwise clones it into a temporary directory. It also sets up the desktop entries, icon, systemd user service and embedding model, then runs `strand-core doctor`. It refuses to run as root and is safe to re-run.
+
+| Flag | Effect |
+|------|--------|
+| `--core-only` | Install only `strand-core` and `strand-workbench` (headless servers). |
+| `--splice-dir PATH` | Use a local `strand-splice` checkout. |
+| `--editable` | Editable installs for development; requires a local `strand-splice` (sibling or `--splice-dir`) unless `--core-only`. |
+
+Without systemd, run the daemon in the foreground with `strand-core daemon --diag`.
 
 ### Use
 
-This repository ships two entrypoints: `strand-core` (daemon and operator CLI) and `strand-workbench` (window-only reference UI). The bare `strand` command and the system tray are reserved for the `strand-splice` desktop shell, so nothing here installs `~/.local/bin/strand`. The installed `strand-workbench.desktop` sets `NoDisplay=true`, so `strand` (from `strand-splice`) is the sole visible Strand menu entry; the workbench is still launched via `strand` (Open Workbench) or `strand-workbench`.
+This repository ships two entrypoints: `strand-core` (daemon and operator CLI) and `strand-workbench` (window-only reference UI). The full-suite install adds `strand` (desktop app and system tray) from `strand-splice`; the core code never imports it. The installed `strand-workbench.desktop` sets `NoDisplay=true`, so `strand` is the sole visible Strand menu entry; the workbench is still launched via `strand` (Open Workbench) or `strand-workbench`.
 
 ```bash
 strand-core doctor       # check the install, service, socket and database
@@ -88,8 +94,8 @@ Maintenance commands that work directly on the database (the daemon need not be 
 ### Uninstall
 
 ```bash
-./scripts/uninstall.sh           # removes the service, package, desktop entry and icon; keeps memory.db
-./scripts/uninstall.sh --purge   # also deletes ~/.config/strand, ~/.local/share/strand and ~/.cache/strand (wipes memory.db)
+./scripts/uninstall.sh           # removes the service, packages (including `strand-splice`), desktop entries and icon; keeps memory.db
+./scripts/uninstall.sh --purge   # also deletes ~/.config/strand, ~/.local/share/strand and ~/.cache/strand and ~/.config/strand-splice (wipes memory.db)
 ```
 
 ## Documentation
