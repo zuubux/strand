@@ -47,9 +47,8 @@ ApplicationWindow {
     font.family: Theme.uiFontFamily
 
     readonly property var diag: bridge ? bridge.diagnostics : null
-    property bool drawerOpen: false
     property bool settingsOpen: false
-    // STRAND CALIBRATION tabs: 0 = Calibration, 1 = Splices (SplicesTab.qml).
+    // STRAND CALIBRATION tabs: 0 = Calibration, 1 = Splices (SplicesTab.qml), 2 = Telemetry (TelemetryTab.qml).
     property int settingsTab: 0
     // First run: no engine configured and nothing said yet -> Welcome Card replaces chat chrome.
     property bool welcomeDismissed: false
@@ -160,15 +159,12 @@ ApplicationWindow {
         return true
     }
 
-    function toggleDrawer() { drawerOpen = !drawerOpen }
-
     // Tab while streaming: fast-forward the paced buffer onto the transcript at once.
     function flushStream() {
         if (bridge && bridge.busy)
             bridge.flush_stream()
     }
 
-    // Esc: stop the running stream; else dismiss the telemetry drawer; else clear the input.
     function openSettings() {
         if (welcomeActive)
             return
@@ -348,6 +344,20 @@ ApplicationWindow {
         settingsTab = index
         if (index === 1)
             refreshSplices()
+        else if (index === 2 && bridge)
+            bridge.refreshTelemetry()
+    }
+
+    // Ctrl+D: open the modal on Telemetry, or close it when already there.
+    function toggleTelemetry() {
+        if (settingsOpen && settingsTab === 2) {
+            closeSettings()
+            return
+        }
+        if (!settingsOpen)
+            openSettings()
+        if (settingsOpen)
+            selectSettingsTab(2)
     }
 
     function closeSettings() {
@@ -360,14 +370,13 @@ ApplicationWindow {
         return bridge.saveConfig(data)
     }
 
+    // Esc: close the settings modal; else stop the running stream; else clear the input.
     function handleEscape() {
         if (settingsOpen) {
             closeSettings()
             return
         }
-        if (drawerOpen && !bridge.busy)
-            drawerOpen = false
-        else if (bridge.busy)
+        if (bridge.busy)
             bridge.abort()
         else
             input.text = ""
@@ -671,7 +680,7 @@ ApplicationWindow {
     }
 
     Shortcut { sequence: "Ctrl+L"; context: Qt.WindowShortcut; onActivated: root.newSession() }
-    Shortcut { sequence: "Ctrl+D"; context: Qt.WindowShortcut; onActivated: root.toggleDrawer() }
+    Shortcut { sequence: "Ctrl+D"; context: Qt.WindowShortcut; onActivated: root.toggleTelemetry() }
     Shortcut { sequence: "Tab"; enabled: bridge ? bridge.busy : false; context: Qt.WindowShortcut; onActivated: root.flushStream() }
     Shortcut { sequence: "Escape"; context: Qt.WindowShortcut; onActivated: root.handleEscape() }
 
@@ -1396,30 +1405,6 @@ ApplicationWindow {
                 spacing: 4
                 opacity: 0.6
                 Rectangle {
-                    id: telemetryButton
-                    objectName: "telemetryButton"
-                    width: 26
-                    height: 26
-                    radius: 13
-                    color: telemetryButtonMouse.containsMouse ? Theme.controlHover : "transparent"
-                    Behavior on color { ColorAnimation { duration: 120 } }
-                    Label {
-                        anchors.centerIn: parent
-                        text: "\u223F"
-                        color: root.drawerOpen ? root.accent : root.dim
-                        font.pixelSize: 14
-                    }
-                    MouseArea {
-                        id: telemetryButtonMouse
-                        anchors.fill: parent
-                        hoverEnabled: true
-                        cursorShape: Qt.PointingHandCursor
-                        onClicked: root.toggleDrawer()
-                    }
-                    ToolTip.visible: telemetryButtonMouse.containsMouse
-                    ToolTip.text: "Diagnostics (Ctrl+D)"
-                }
-                Rectangle {
                     id: settingsButton
                     objectName: "settingsButton"
                     width: 26
@@ -1449,25 +1434,6 @@ ApplicationWindow {
 
     }
 
-    // Click-away scrim: transparent, active only while the drawer is open, directly beneath it.
-    MouseArea {
-        id: drawerDismiss
-        objectName: "drawerDismiss"
-        anchors.fill: parent
-        z: 95
-        enabled: root.drawerOpen
-        visible: root.drawerOpen
-        onClicked: root.drawerOpen = false
-    }
-
-    // Telemetry drawer (TelemetryDrawer.qml): floats over the right edge, never part of the layout.
-    TelemetryDrawer {
-        id: telemetryDrawer
-        open: root.drawerOpen
-        diag: root.diag
-        onCloseRequested: root.drawerOpen = false
-    }
-
     Connections {
         target: bridge
         function onAvailableModelsChanged() { root.applyWelcomeModels() }
@@ -1481,14 +1447,14 @@ ApplicationWindow {
         onAccepted: root.attachDropped(selectedFiles)
     }
 
-    // Window-wide drop target below the drawer/modals; DropArea never consumes mouse or wheel events.
+    // Window-wide drop target below the modals; DropArea never consumes mouse or wheel events.
     DropArea {
         id: windowDropArea
         objectName: "windowDropArea"
         anchors.fill: parent
         z: 50
         keys: ["text/uri-list"]
-        enabled: !root.settingsOpen && !root.drawerOpen
+        enabled: !root.settingsOpen
         onDropped: function(drop) {
             if (drop.hasUrls)
                 root.attachDropped(drop.urls)

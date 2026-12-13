@@ -44,6 +44,7 @@ from strand.config import (
     load_config,
     save_config,
 )
+from strand.extractors import DEFAULT_EXTRACTOR_URL
 from strand.common import DECAY_PRIORITY_FLOOR, is_derived_personality
 from strand.db import _ACTIVE, PRIVATE_ENTITY_SQL, DatabaseManager
 from strand.resolver import effective_priority
@@ -221,6 +222,7 @@ class Bridge(QObject):
     availableExtractorModelsChanged = Signal()
     extractorProbeStatusChanged = Signal()
     _extractorModelsResult = Signal(int, bool, list)
+    _telemetryResult = Signal(str, str)
     isProbingModelsChanged = Signal()
     probeStatusChanged = Signal()
     _probeResult = Signal(bool, list)
@@ -253,6 +255,10 @@ class Bridge(QObject):
         self._shown = False
         self._pulse = False
         self._grounding = ""
+        self._last_grounding = "None yet"
+        self._graph_summary = "Unavailable"
+        self._extractor_summary: str | None = None
+        self._telemetryResult.connect(self._on_telemetry_result)
         self._timer = QTimer(self)
         self._timer.setInterval(PACE_INTERVAL_MS)
         self._timer.timeout.connect(self._tick)
@@ -479,9 +485,47 @@ class Bridge(QObject):
             "throughput": "0.0 t/s",
             "ledger": "Active" if self._history else "Cached",
             "outcome": "",
+            "grounding_summary": self._last_grounding,
+            "ledger_turns": sum(1 for m in self._history if m.get("role") == "assistant"),
+            "extractor_summary": self._extractor_summary or self._extractor_label(None),
+            "graph_summary": self._graph_summary,
         }
         info.update(self._turn)
         return info
+
+    def _extractor_label(self, reachable: bool | None) -> str:
+        model = (self._config.extractor_model or "").strip()
+        if not model:
+            return "Not configured"
+        if reachable is None:
+            return f"{model} (Unchecked)"
+        return f"{model} (Reachable)" if reachable else "Offline"
+
+    @Slot()
+    def refreshTelemetry(self) -> None:
+        """Refresh graph totals and extractor reachability off-thread, then re-emit diagnostics."""
+        self._run_async(self._refresh_telemetry)
+
+    async def _refresh_telemetry(self) -> None:
+        graph = "Unavailable"
+        try:
+            async with self.make_client() as client:
+                resp = await client.get("/v1/memory/stats", headers=self._headers(), timeout=3.0)
+            if resp.status_code < 400:
+                data = resp.json()
+                graph = f"{int(data['entities'])} entities \u00b7 {int(data['edges'])} edges \u00b7 {int(data['episodes'])} episodes"
+        except Exception:  # noqa: BLE001 - an offline kernel is a label, never an error
+            graph = "Unavailable"
+        extractor = self._extractor_label(None)
+        if (self._config.extractor_model or "").strip():
+            ok, _ = await self._extractor_status(self._config.extractor_url or DEFAULT_EXTRACTOR_URL)
+            extractor = self._extractor_label(ok)
+        self._telemetryResult.emit(graph, extractor)
+
+    @Slot(str, str)
+    def _on_telemetry_result(self, graph: str, extractor: str) -> None:
+        self._graph_summary, self._extractor_summary = graph, extractor
+        self.diagnosticsChanged.emit()
 
     @Property(list, notify=availableModelsChanged)
     def availableModels(self) -> list[str]:
@@ -643,7 +687,9 @@ class Bridge(QObject):
         grounded = any(counts.values())
         if grounded:
             self._hold_until = time.monotonic() + GROUNDING_HOLD_S
-        self._set_grounding(grounded, grounding_summary(counts))
+        summary = grounding_summary(counts)
+        self._last_grounding = summary or "No entities traversed"
+        self._set_grounding(grounded, summary)
 
     def _emit_text(self, text: str) -> None:
         self._shown = True
@@ -900,6 +946,7 @@ class Bridge(QObject):
             return
         if current:
             self._history.append({"role": "assistant", "content": "".join(parts)})
+            self.diagnosticsChanged.emit()  # ledger_turns now includes this turn
         self._deliver_end(gen, paced, self.streamFinished)
 
     async def _consume(
@@ -1570,10 +1617,14 @@ class Bridge(QObject):
         self._run_async(lambda: self._probe_extractor(url))
 
     async def _probe_extractor(self, url: str) -> None:
+        ok, message = await self._extractor_status(url)
+        self.extractorStatusChanged.emit(ok, message)
+
+    async def _extractor_status(self, url: str) -> tuple[bool, str]:
+        """Probe a local SLM endpoint; returns (reachable, message) and never raises."""
         base = url.strip().rstrip("/")
         if not base.startswith(("http://", "https://")):
-            self.extractorStatusChanged.emit(False, "Enter an http(s) URL")
-            return
+            return False, "Enter an http(s) URL"
         candidates = [f"{base}/models"]
         if not base.endswith("/v1"):
             candidates.append(f"{base}/v1/models")
@@ -1583,14 +1634,13 @@ class Bridge(QObject):
                 for target in candidates:
                     resp = await client.get(target)
                     if resp.status_code < 400:
-                        self.extractorStatusChanged.emit(True, "Connected")
-                        return
+                        return True, "Connected"
                     message = f"HTTP {resp.status_code}"
         except httpx.TimeoutException:
             message = "Timed out"
         except httpx.HTTPError as exc:
             message = f"Unreachable: {type(exc).__name__}"
-        self.extractorStatusChanged.emit(False, message)
+        return False, message
 
     def _make_probe_client(self) -> httpx.AsyncClient:
         if self._probe_factory is not None:
@@ -1639,10 +1689,16 @@ class Bridge(QObject):
         self._cleanup_staging()
         self._history.clear()
         self._turn = {}
+        self._last_grounding = "None yet"
         self._session_id = f"ui-{uuid.uuid4().hex[:12]}"
         self.sessionChanged.emit()
         self.diagnosticsChanged.emit()
         self.conversationReset.emit()
+
+    @Slot()
+    def resetSession(self) -> None:
+        """Telemetry-tab alias for `newConversation`: fresh session id, empty ledger."""
+        self.newConversation()
 
     @Slot(str)
     def setModel(self, name: str) -> None:

@@ -6,7 +6,7 @@ SegmentButton 1.0 SegmentButton.qml
 ConsequenceLabel 1.0 ConsequenceLabel.qml
 CompactCheckBox 1.0 CompactCheckBox.qml
 WizardButton 1.0 WizardButton.qml
-TelemetryDrawer 1.0 TelemetryDrawer.qml
+TelemetryTab 1.0 TelemetryTab.qml
 WelcomeWizard 1.0 WelcomeWizard.qml
 SettingsModal 1.0 SettingsModal.qml
 CalibrationTab 1.0 CalibrationTab.qml

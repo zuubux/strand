@@ -2,7 +2,7 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 
-// STRAND CALIBRATION modal card: tab bar over the Calibration tab and the Splices control deck.
+// STRAND CALIBRATION modal card: tab bar over the Calibration tab, the Splices control deck and the Telemetry tab.
 Rectangle {
     id: modal
     objectName: "settingsModal"
@@ -50,13 +50,13 @@ Rectangle {
                         Layout.leftMargin: 14
                         spacing: 4
                         Repeater {
-                            model: ["Calibration", "Splices"]
+                            model: ["Calibration", "Splices", "Telemetry"]
                             delegate: Rectangle {
                                 id: tabPill
                                 required property int index
                                 required property string modelData
                                 readonly property bool current: modal.currentTab === index
-                                objectName: index === 0 ? "settingsTabCalibration" : "settingsTabSplices"
+                                objectName: ["settingsTabCalibration", "settingsTabSplices", "settingsTabTelemetry"][index]
                                 width: tabLabel.implicitWidth + 24
                                 height: 24
                                 radius: 12
@@ -118,6 +118,14 @@ Rectangle {
             Layout.fillWidth: true
             Layout.fillHeight: true
             visible: modal.currentTab === 1
+        }
+
+        TelemetryTab {
+            objectName: "telemetryTabHost"
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            visible: modal.currentTab === 2
+            diag: bridge ? bridge.diagnostics : null
         }
     }
 }

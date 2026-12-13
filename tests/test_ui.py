@@ -607,16 +607,25 @@ def _load_window(b):
     return engine, engine.rootObjects()[0]
 
 
-def test_qml_hotkey_actions_and_drawer(qapp):
+def test_qml_hotkey_actions_and_telemetry_tab(qapp):
     from PySide6.QtCore import QMetaObject
 
-    b = make_bridge(lambda r: httpx.Response(200, content=sse("ok")))
+    b = _telemetry_bridge(200, True)  # configured upstream key: no welcome wizard
     engine, win = _load_window(b)
-    assert win.property("drawerOpen") is False  # hidden by default
-    QMetaObject.invokeMethod(win, "toggleDrawer")
-    assert win.property("drawerOpen") is True
-    QMetaObject.invokeMethod(win, "toggleDrawer")
-    assert win.property("drawerOpen") is False
+    assert win.property("settingsOpen") is False  # hidden by default
+    assert win.property("drawerOpen") is None  # slide-out retired
+    QMetaObject.invokeMethod(win, "toggleTelemetry")  # what Ctrl+D triggers
+    assert win.property("settingsOpen") is True and win.property("settingsTab") == 2
+    QMetaObject.invokeMethod(win, "toggleTelemetry")  # already on Telemetry: closes
+    assert win.property("settingsOpen") is False
+    QMetaObject.invokeMethod(win, "toggleTelemetry")
+    QMetaObject.invokeMethod(win, "handleEscape")  # Esc closes the modal
+    assert win.property("settingsOpen") is False
+    # The corner holds only the cog; the wave glyph button and drawer scrim are gone.
+    assert win.findChild(object, "settingsButton") is not None
+    assert win.findChild(object, "telemetryButton") is None
+    assert win.findChild(object, "drawerDismiss") is None
+    assert win.findChild(object, "drawer") is None
 
     old = b.sessionId
     QMetaObject.invokeMethod(win, "newSession")  # what Ctrl+L triggers
@@ -626,6 +635,7 @@ def test_qml_hotkey_actions_and_drawer(qapp):
     input_item.setProperty("text", "draft")
     QMetaObject.invokeMethod(win, "handleEscape")  # idle Esc clears the input
     assert input_item.property("text") == ""
+    b.shutdown()
     engine.deleteLater()
 
 
@@ -2832,3 +2842,99 @@ def test_save_config_model_default_syncs_live_model(qapp, home, monkeypatch):
     env_b = Bridge(config=Config(), client_factory=factory)
     assert env_b.saveConfig({"model_default": "models/other"}) is True
     assert env_b.modelName == "env-model"
+
+
+def test_diagnostics_cognitive_fields_defaults_and_turn(qapp):
+    b = make_bridge(lambda r: httpx.Response(200, content=sse("ok"), headers={"X-Strand-Grounding": "entities=2;edges=1"}))
+    d = b.diagnostics
+    assert d["grounding_summary"] == "None yet" and d["ledger_turns"] == 0
+    assert d["graph_summary"] == "Unavailable" and d["extractor_summary"] == "Not configured"
+    b._history.append({"role": "user", "content": "hi"})
+    asyncio.run(b._stream([{"role": "user", "content": "hi"}]))
+    d = b.diagnostics
+    assert d["ledger_turns"] == 1 and d["ledger"] == "Active"
+    assert d["grounding_summary"] != "None yet"
+    b.newConversation()
+    d = b.diagnostics
+    assert d["grounding_summary"] == "None yet" and d["ledger_turns"] == 0
+    for key in ("ttft_ms", "total_ms", "throughput", "token_count", "ledger", "transport", "sessionId", "model",
+                "status", "private", "promptChars", "replyChars", "latencyMs", "firstTokenMs", "outcome"):
+        assert key in d
+
+
+def _settle_telemetry(b, timeout=5.0):
+    import time
+
+    from PySide6.QtCore import QCoreApplication
+
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        QCoreApplication.processEvents()
+        if b.diagnostics["graph_summary"] != "Unavailable":
+            return
+        time.sleep(0.005)
+    raise AssertionError("telemetry refresh did not finish in time")
+
+
+def _telemetry_bridge(stats_status, extractor_ok, model="qwen2.5:14b"):
+    def handler(request):
+        if request.url.path == "/v1/memory/stats":
+            if stats_status != 200:
+                return httpx.Response(stats_status, json={})
+            return httpx.Response(200, json={"entities": 5, "edges": 7, "episodes": 3})
+        return httpx.Response(200, json={})
+
+    factory = lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler), base_url="http://strand")  # noqa: E731
+    probe = lambda: httpx.AsyncClient(  # noqa: E731
+        transport=httpx.MockTransport(lambda r: httpx.Response(200 if extractor_ok else 503, json={}))
+    )
+    cfg = Config(extractor_model=model, extractor_url="http://127.0.0.1:11434/v1", upstream_api_key="k")
+    return Bridge(config=cfg, model="m", client_factory=factory, probe_factory=probe)
+
+
+def test_refresh_telemetry_reports_graph_and_extractor(qapp):
+    b = _telemetry_bridge(200, True)
+    asyncio.run(b._refresh_telemetry())
+    d = b.diagnostics
+    assert d["graph_summary"] == "5 entities \u00b7 7 edges \u00b7 3 episodes"
+    assert d["extractor_summary"] == "qwen2.5:14b (Reachable)"
+
+
+def test_refresh_telemetry_offline_states(qapp):
+    b = _telemetry_bridge(500, False)
+    asyncio.run(b._refresh_telemetry())
+    assert b.diagnostics["graph_summary"] == "Unavailable" and b.diagnostics["extractor_summary"] == "Offline"
+    b = _telemetry_bridge(200, True, model="")
+    asyncio.run(b._refresh_telemetry())
+    assert b.diagnostics["extractor_summary"] == "Not configured"
+
+
+def test_refresh_telemetry_slot_runs_off_thread_and_emits(qapp):
+    b = _telemetry_bridge(200, True)
+    changed = []
+    b.diagnosticsChanged.connect(lambda: changed.append(1))
+    b.refreshTelemetry()
+    _settle_telemetry(b)
+    assert changed and b.diagnostics["graph_summary"].startswith("5 entities")
+    b.shutdown()
+
+
+def test_qml_telemetry_tab_selection(qapp, home):
+    from PySide6.QtCore import Q_ARG, QMetaObject
+
+    b = _telemetry_bridge(200, True)
+    engine, win = _load_window(b)
+    QMetaObject.invokeMethod(win, "openSettings")
+    QMetaObject.invokeMethod(win, "selectSettingsTab", Q_ARG("QVariant", 2))
+    assert win.property("settingsTab") == 2
+    _settle_telemetry(b)
+    assert b.diagnostics["graph_summary"].startswith("5 entities")
+    host = win.findChild(object, "telemetryTabHost")
+    assert host is not None and host.property("visible") is True
+    assert host.property("diag")["graph_summary"].startswith("5 entities")  # tab is bound to the live map
+    QMetaObject.invokeMethod(win, "toggleTelemetry")  # already on tab 2: closes
+    assert win.property("settingsOpen") is False
+    QMetaObject.invokeMethod(win, "toggleTelemetry")  # closed: opens straight on Telemetry
+    assert win.property("settingsOpen") is True and win.property("settingsTab") == 2
+    b.shutdown()
+    engine.deleteLater()

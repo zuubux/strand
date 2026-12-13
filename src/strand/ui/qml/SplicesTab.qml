@@ -499,6 +499,14 @@ Item {
                     Layout.fillWidth: true
                 }
 
+                // Top-pack the title/hint while the (hidden) ScrollView contributes no fill item.
+                Item {
+                    objectName: "feedSpacer"
+                    visible: !feedScroll.visible
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+                }
+
                 ScrollView {
                     id: feedScroll
                     objectName: "feedScroll"
