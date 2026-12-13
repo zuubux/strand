@@ -15,7 +15,7 @@ FENCE_RE = re.compile(r"^[ \t]{0,3}```[ \t]*([\w+.#-]*)[ \t]*$")
 IMAGE_RE = re.compile(r"!\[([^\]]*)\](?:\((?:[^()]|\([^()]*\))*\)|\[[^\]]*\])?")
 HELP_TEXT = (
     "Commands: /new (fresh session), /private on|off (send X-Strand-Allow-Private), "
-    "/model <name> (switch model), /help. Ctrl+L new session, Ctrl+D diagnostics, Esc stop/clear."
+    "/model <name> (switch model), /remember <note> (anchor a note into memory), /help. Ctrl+L new session, Ctrl+D diagnostics, Esc stop/clear."
 )
 
 

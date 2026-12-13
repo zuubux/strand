@@ -114,12 +114,44 @@ def test_refresh_lists_tiles_with_metadata(make_bridge):
     b.refreshSplices()
     settle(b)
     rows = {s["name"]: s for s in b.splices}
-    assert {"brief", "dossier", "pulse", "recall", "react"} <= set(rows)
+    assert set(rows) == {"pulse", "react"}  # always-on memory verbs are not toggle tiles
     for row in rows.values():
         assert set(row) == {"name", "intent", "description", "enabled"}
         assert row["enabled"] is True and row["intent"]
     assert b.spliceCount == len(rows) == b.activeCount
     assert b.activeSummary == f"{len(rows)} active"
+
+
+def test_non_toggleable_splices_are_filtered_and_toggle_is_a_noop(make_bridge, home, monkeypatch):
+    core = sb.load_core()
+    real = core.discover_splices()
+    assert {n for n, c in real.items() if not getattr(c, "toggleable", True)} >= {"brief", "remember"}
+    b = make_bridge()
+    b.refreshSplices()
+    settle(b)
+    assert [s["name"] for s in b.splices] == sorted(
+        n for n, c in real.items() if getattr(c, "toggleable", True)
+    )
+    assert b.activeSummary == f"{b.spliceCount} active"
+
+    cfg = home / ".config" / "strand-splice" / "config.json"
+    b.toggleSplice("remember", False)
+    settle(b)
+    assert not cfg.exists() and "always on" in b.message
+    assert "remember" not in {s["name"] for s in b.splices}
+
+    class Fixed:
+        toggleable = False
+
+    class Plain:
+        pass  # no `toggleable` attribute defaults to True
+
+    core.discover_splices = lambda: {"hidden": Fixed(), "shown": Plain()}
+    monkeypatch.setattr(sb, "load_core", lambda: core)
+    b.refreshSplices()
+    settle(b)
+    assert [s["name"] for s in b.splices] == ["shown"]
+    assert b.activeSummary == "1 active"
 
 
 def test_toggle_persists_atomically_and_updates_summary(make_bridge, home):
@@ -157,10 +189,10 @@ def test_toggle_preserves_other_config_keys(make_bridge, home):
     cfg.parent.mkdir(parents=True)
     cfg.write_text(json.dumps({"model": "keep-me"}))
     b = make_bridge()
-    b.toggleSplice("browse", False)
+    b.toggleSplice("pulse", False)
     settle(b)
     data = json.loads(cfg.read_text())
-    assert data["model"] == "keep-me" and data["disabled_splices"] == ["browse"]
+    assert data["model"] == "keep-me" and data["disabled_splices"] == ["pulse"]
 
 
 def test_toggle_error_is_reported_not_raised(make_bridge, monkeypatch):
@@ -327,6 +359,44 @@ def test_feed_is_newest_first_one_card_per_kind(make_bridge, orch):
     b.runBrief(False)
     settle(b)
     assert [c["kind"] for c in b.feedCards] == ["brief", "triage"]
+
+
+def test_remember_note_runs_on_worker_and_prepends_card(make_bridge, orch):
+    b = make_bridge()
+    orch.outcomes["brief"] = outcome("brief", "b")
+    b.runBrief(False)
+    settle(b)
+    orch.outcomes["remember"] = outcome("remember", "Noted: I use tabs.", snippet="I use tabs")
+    b.rememberNote("  I use tabs  ")
+    assert b.busy is True
+    settle(b)
+    assert orch.calls[-1] == ("run", "remember", ["--text", "I use tabs"])
+    assert orch.threads[-1].name == "strand-ui-io"
+    card = b.feedCards[0]
+    assert card["kind"] == "remember" and card["title"] == "Remembered" and card["ok"]
+    assert card["headline"] == "Noted: I use tabs." and card["payload"]["snippet"] == "I use tabs"
+    assert [c["kind"] for c in b.feedCards] == ["remember", "brief"]
+
+
+def test_remember_note_blank_failure_and_missing(make_bridge, orch, monkeypatch):
+    b = make_bridge()
+    b.rememberNote("   ")
+    assert b.message == "Enter a note to remember." and orch.calls == []
+    orch.outcomes["remember"] = SpliceOutcome("remember", False, None, error="daemon down", error_code="x")
+    b.rememberNote("x")
+    settle(b)
+    assert b.feedCards[0]["ok"] is False and b.message == "daemon down"
+    monkeypatch.setattr(sb, "load_core", lambda: None)
+    b.rememberNote("y")
+    assert "strand-splice is not installed" in b.message
+
+
+def test_remember_slash_command_parsing():
+    from strand.ui.markdown import HELP_TEXT, parse_command
+
+    assert parse_command("/remember I prefer tabs") == ("remember", "I prefer tabs")
+    assert parse_command("/remember") == ("remember", "")
+    assert "/remember <note>" in HELP_TEXT
 
 
 # ---- react alerts -----------------------------------------------------------------------------

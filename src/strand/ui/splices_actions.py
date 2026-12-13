@@ -201,6 +201,16 @@ def quick_lookup_task(orchestrator: Callable[[], Any], text: str) -> dict[str, A
     return summarize_lookup(text, orchestrator().gather(calls))
 
 
+def run_remember_task(orchestrator: Callable[[], Any], text: str) -> dict[str, Any]:
+    """Run the `remember` splice for `text` on the worker thread; a crisp confirmation payload."""
+    outcome = orchestrator().run("remember", ["--text", text])
+    if not outcome.ok:
+        return _error_card(_outcome_error(outcome))
+    reply = outcome.result.text if outcome.result is not None else ""
+    snippet = outcome.data.get("snippet") if isinstance(outcome.data, dict) else None
+    return {"ok": True, "text": reply or "Noted.", "snippet": _clip(snippet or text, 120)}
+
+
 __all__ = [
     "LOOKUP_DAYS",
     "LOOKUP_LIMIT",
@@ -214,6 +224,7 @@ __all__ = [
     "quick_lookup_task",
     "run_brief_task",
     "run_host_triage_task",
+    "run_remember_task",
     "summarize_brief",
     "summarize_lookup",
     "summarize_react",

@@ -1685,9 +1685,17 @@ class Bridge(QObject):
                 return f"Model: {self._model}. Usage: /model <name>"
             self.setModel(arg)
             return f"Model set to {self._model}."
+        if name == "remember":  # dispatched to the Splices bridge by main.qml (rememberText)
+            return f"Anchoring note: {arg[:80]}" if arg else "Usage: /remember <note>"
         if name == "help":
             return HELP_TEXT
         return f"Unknown command /{name}. {HELP_TEXT}"
+
+    @Slot(str, result=str)
+    def rememberText(self, text: str) -> str:
+        """The note of a `/remember <note>` command, or "" for anything else."""
+        parsed = parse_command(text)
+        return parsed[1] if parsed is not None and parsed[0] == "remember" else ""
 
     # -- input history (Up/Down in the input bar) ---------------------------------------
     def _remember(self, text: str) -> None:

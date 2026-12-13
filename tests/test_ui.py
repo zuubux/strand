@@ -1017,6 +1017,10 @@ def _fake_splices_bridge():
             self.calls.append(("toggle", name, enabled))
 
         @Slot(str)
+        def rememberNote(self, text):
+            self.calls.append(("remember", text))
+
+        @Slot(str)
         def quickLookup(self, query):
             self.calls.append(("lookup", query))
 
@@ -1098,10 +1102,30 @@ def test_qml_splices_tab_with_bridge(qapp, home):
     assert len(host.property("spliceList")) == 2 and len(host.property("feed")) == 2
     assert win.findChild(object, "lookupField").property("placeholderText") == "Quick lookup: entity or phrase..."
     assert win.findChild(object, "noLlmBox") is not None and win.findChild(object, "spliceGrid") is not None
+    anchor = win.findChild(object, "anchorField")
+    assert anchor.property("placeholderText") == "Anchor a note into memory..."
+    sb.calls.clear()
+    anchor.setProperty("text", "I use tabs")
+    QMetaObject.invokeMethod(host, "anchorNote")
+    assert sb.calls == [("remember", "I use tabs")] and anchor.property("text") == ""
+    QMetaObject.invokeMethod(host, "anchorNote")  # blank input is not dispatched
+    assert sb.calls == [("remember", "I use tabs")]
     assert win.findChild(object, "splicesUnavailable").property("visible") is False
     QMetaObject.invokeMethod(win, "handleEscape")
     assert win.property("settingsOpen") is False
     engine.deleteLater()
+
+
+def test_remember_command_feedback_and_parse(qapp, home):
+    b = make_bridge(lambda r: httpx.Response(200, json={}), config=Config(upstream_api_key="k"))
+    from strand.ui.markdown import parse_command
+
+    assert parse_command("/remember a b") == ("remember", "a b")
+    assert b.rememberText("/remember  a b ") == "a b" and b.rememberText("/new") == ""
+    assert b.rememberText("plain") == ""
+    assert "a b" in b.runCommand("/remember a b")
+    assert "Usage" in b.runCommand("/remember")
+    b.shutdown()
 
 
 def test_extractor_model_read_and_save(qapp, home):

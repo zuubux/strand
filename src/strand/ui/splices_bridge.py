@@ -23,6 +23,7 @@ from strand.ui.splices_actions import (
     quick_lookup_task,
     run_brief_task,
     run_host_triage_task,
+    run_remember_task,
     summarize_react,
 )
 
@@ -33,9 +34,15 @@ MAX_CARDS = 20
 JOIN_TIMEOUT = 2.0
 MISSING_MESSAGE = "strand-splice is not installed; the Splices tab is unavailable."
 
-_KINDS = ("splices", "brief", "triage", "lookup", "react", "pulse")
-_FEED_KINDS = ("brief", "triage", "lookup", "react")
-_TITLES = {"brief": "Brief", "triage": "Host triage", "lookup": "Lookup", "react": "React"}
+_KINDS = ("splices", "brief", "triage", "lookup", "remember", "react", "pulse")
+_FEED_KINDS = ("brief", "triage", "lookup", "remember", "react")
+_TITLES = {
+    "brief": "Brief",
+    "triage": "Host triage",
+    "lookup": "Lookup",
+    "remember": "Remembered",
+    "react": "React",
+}
 
 
 def load_core() -> Any:
@@ -95,7 +102,7 @@ class SplicesBridge(QObject):
         return any(self._pending[k] for k in _FEED_KINDS)
 
     def _active_summary(self) -> str:
-        """`6 active` when every splice is enabled, else `5 of 6 active`."""
+        """`2 active` when every toggleable splice is enabled, else `1 of 2 active`."""
         total = len(self._splices)
         active = sum(1 for s in self._splices if s["enabled"])
         return f"{active} active" if active == total else f"{active} of {total} active"
@@ -175,6 +182,7 @@ class SplicesBridge(QObject):
     # -- splice switchboard ------------------------------------------------------
     @staticmethod
     def _snapshot() -> list[dict[str, Any]]:
+        """Tiles for toggleable splices only; always-on verbs (brief, recall, remember...) are hidden."""
         core = load_core()
         config = core.load_config()
         found = core.discover_splices()
@@ -186,6 +194,7 @@ class SplicesBridge(QObject):
                 "enabled": bool(config.is_splice_enabled(name)),
             }
             for name in sorted(found)
+            if bool(getattr(found[name], "toggleable", True))
         ]
 
     @Slot()
@@ -212,9 +221,16 @@ class SplicesBridge(QObject):
             with self._config_lock:
                 result: dict[str, Any] = {}
                 try:
-                    load_core().set_splice_enabled(name, enabled)
-                except (OSError, ValueError) as exc:
-                    result["error"] = f"Could not update '{name}': {exc}"
+                    known = load_core().discover_splices().get(name)
+                except Exception:  # discovery trouble must not block the toggle path
+                    known = None
+                if known is not None and not bool(getattr(known, "toggleable", True)):
+                    result["error"] = f"'{name}' is always on and cannot be toggled."
+                else:
+                    try:
+                        load_core().set_splice_enabled(name, enabled)
+                    except (OSError, ValueError) as exc:
+                        result["error"] = f"Could not update '{name}': {exc}"
                 try:
                     result["splices"] = self._snapshot()
                 except Exception as exc:
@@ -267,6 +283,21 @@ class SplicesBridge(QObject):
             return quick_lookup_task(_orchestrator, text)
 
         self._spawn("lookup", f"Looking up “{text}”…", work)
+
+    @Slot(str)
+    def rememberNote(self, text: str) -> None:
+        """Anchor an explicit note via the `remember` splice (worker thread) and card the result."""
+        note = (text or "").strip()
+        if not note:
+            self._set_message("Enter a note to remember.")
+            return
+        if not self._require():
+            return
+
+        def work() -> dict[str, Any]:
+            return run_remember_task(_orchestrator, note)
+
+        self._spawn("remember", "Anchoring note…", work)
 
     def _apply_feed(self, kind: str, payload: Any, error: Any) -> None:
         card = payload if isinstance(payload, dict) else _error_card(str(error) if error else None)

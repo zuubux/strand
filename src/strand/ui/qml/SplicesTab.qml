@@ -24,6 +24,13 @@ Item {
 
     implicitHeight: 360
 
+    function anchorNote() {
+        if (!bridgeReady || anchorField.text.trim().length === 0)
+            return
+        sb.rememberNote(anchorField.text)
+        anchorField.text = ""
+    }
+
     // ---- reusable pieces --------------------------------------------------------------------
     component Badge: Rectangle {
         id: badge
@@ -351,6 +358,37 @@ Item {
             }
         }
 
+        // Anchor an explicit note into memory (`remember` splice)
+        RowLayout {
+            Layout.fillWidth: true
+            spacing: 8
+            TextField {
+                id: anchorField
+                objectName: "anchorField"
+                Layout.fillWidth: true
+                implicitHeight: 32
+                placeholderText: "Anchor a note into memory..."
+                placeholderTextColor: Theme.placeholderText
+                color: Theme.textPrimary
+                font.family: tab.uiFamily
+                font.pixelSize: 12
+                selectByMouse: true
+                background: Rectangle {
+                    radius: Theme.controlRadius
+                    color: Theme.fieldBackground
+                    border.width: 1
+                    border.color: anchorField.activeFocus ? tab.infoTone : Theme.controlBorder
+                }
+                onAccepted: tab.anchorNote()
+            }
+            Pill {
+                objectName: "rememberButton"
+                text: "Remember"
+                enabled: tab.bridgeReady
+                onClicked: tab.anchorNote()
+            }
+        }
+
         // Quick lookup & actions
         RowLayout {
             Layout.fillWidth: true
@@ -601,6 +639,23 @@ Item {
                                             text: feedCard.p.errors ? feedCard.p.errors.join("; ") : ""
                                             color: tab.warnTone
                                             font.family: tab.uiFamily
+                                            font.pixelSize: 11
+                                            wrapMode: Text.Wrap
+                                            Layout.fillWidth: true
+                                        }
+                                    }
+
+                                    // Remember confirmation
+                                    ColumnLayout {
+                                        visible: !feedCard.failed && feedCard.kind === "remember"
+                                        Layout.fillWidth: true
+                                        spacing: 4
+                                        Body { text: feedCard.p.text ? feedCard.p.text : "" }
+                                        Text {
+                                            visible: !!feedCard.p.snippet
+                                            text: feedCard.p.snippet ? "\u201C" + feedCard.p.snippet + "\u201D" : ""
+                                            color: tab.infoTone
+                                            font.family: tab.monoFamily
                                             font.pixelSize: 11
                                             wrapMode: Text.Wrap
                                             Layout.fillWidth: true

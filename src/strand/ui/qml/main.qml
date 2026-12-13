@@ -446,6 +446,13 @@ ApplicationWindow {
         if (text.charAt(0) === "/") {
             // Client-side commands never leave the machine.
             var feedback = bridge.runCommand(text)
+            var anchor = bridge.rememberText(text)
+            if (anchor.length > 0) {
+                if (typeof splicesBridge !== "undefined" && splicesBridge && splicesBridge.available)
+                    splicesBridge.rememberNote(anchor)
+                else
+                    feedback = "Cannot remember: strand-splice is not available."
+            }
             if (feedback.length > 0) {
                 input.text = ""
                 note(feedback)
