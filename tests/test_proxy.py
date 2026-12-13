@@ -787,9 +787,9 @@ async def _keychron_seed(db, private: bool = False):
     meta = {"private": True} if private else None
     k2 = await db.upsert_entity("Keychron K2 Pro", "system", "Keyboard", meta, origin="model_inferred", confidence=0.6)
     q1 = await db.upsert_entity("Keychron Q1 Max", "system", "Keyboard", meta, origin="model_inferred", confidence=0.6)
-    nic = await db.upsert_entity("Nic", "person", "Operator")
-    await db.upsert_edge(nic, k2, "considers", origin="model_inferred", confidence=0.6)
-    await db.upsert_edge(nic, q1, "recommends", origin="model_inferred", confidence=0.6)
+    alice = await db.upsert_entity("Alice", "person", "Operator")
+    await db.upsert_edge(alice, k2, "considers", origin="model_inferred", confidence=0.6)
+    await db.upsert_edge(alice, q1, "recommends", origin="model_inferred", confidence=0.6)
     for noise in ("Pro Audio", "Pro Tools", "Pro Mode", "Pro Gear", "Max Power"):
         await db.upsert_entity(noise, "concept", "noise")
 
@@ -809,7 +809,7 @@ def test_probe_endpoint_resolves_keychron_names_standalone_and_in_sentences(tmp_
     (standalone, firmware, both), seen = run(scenario())
     assert standalone["matches"][0]["name"] == "Keychron K2 Pro"
     assert standalone["matches"][0]["edges"] == [
-        {"relation": "considers", "source": "Nic", "weight": 1.0, "confidence": 0.6}
+        {"relation": "considers", "source": "Alice", "weight": 1.0, "confidence": 0.6}
     ]
     assert firmware["matches"][0]["name"] == "Keychron K2 Pro"
     names = [m["name"] for m in both["matches"]]

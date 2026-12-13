@@ -16,6 +16,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import time
 from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
@@ -57,7 +58,9 @@ GREP_SKIP_DIRS = frozenset({"node_modules", "__pycache__"})
 MAX_WRITE_BYTES = 256 * 1024
 GIT_TIMEOUT_SECONDS = 10
 # Ring-1 write deny-list (on top of `is_denied_file`): never touch config, secrets or keys.
-WRITE_DENIED_NAME_PATTERNS = (".env*", "*.key", "id_rsa*")
+WRITE_DENIED_NAME_PATTERNS = (".env*", "*.key", "id_rsa*", ".envrc", "conftest.py")
+# SEC-001: directories whose contents auto-execute (editor tasks/settings); never writable by tools.
+WRITE_DENIED_DIR_NAMES = frozenset({".vscode"})
 
 # Phase 8B: headless media inspection. Image bytes are ephemeral runtime data (never persisted).
 MAX_IMAGE_BYTES = 10 * 1024 * 1024
@@ -131,10 +134,27 @@ def is_safe_path(target: str | Path, roots: list[Path]) -> tuple[bool, Path | st
     return False, "path is outside the approved workspace roots"
 
 
+def _in_strand_dirs(path: Path | str) -> bool:
+    """SEC-003: True when `path` sits inside Strand's own config/data directories (any $HOME)."""
+    try:
+        text = os.path.expanduser(str(path))
+        candidate = Path(text).resolve() if Path(text).is_absolute() else None
+    except (OSError, RuntimeError, ValueError):
+        return False
+    if candidate is not None and any(candidate.is_relative_to(d) for d in _protected_dirs()):
+        return True
+    posix = str(path).replace("\\", "/").casefold()
+    return any(marker in posix for marker in ("/.config/strand/", "/.local/share/strand/")) or posix.endswith(
+        ("/.config/strand", "/.local/share/strand")
+    )
+
+
 def is_denied_file(path: Path | str) -> bool:
     """True when `path` names a sensitive file (secrets, keys, tokens, `.git/config`)."""
     posix = str(path).replace("\\", "/").casefold().rstrip("/")
     name = posix.rsplit("/", 1)[-1]
+    if _in_strand_dirs(path):
+        return True
     if any(fnmatch.fnmatchcase(name, pattern) for pattern in DENIED_NAME_PATTERNS):
         return True
     return any(posix == suffix or posix.endswith("/" + suffix) for suffix in DENIED_RELATIVE_SUFFIXES)
@@ -462,7 +482,10 @@ def _python_matches(regex: "re.Pattern[str]", target: Path):
                 for name in sorted(filenames):
                     yield Path(dirpath) / name
         files = walk()
+    deadline = time.monotonic() + GREP_TIMEOUT_SECONDS
     for file in files:
+        if time.monotonic() > deadline:
+            return  # SEC-004: wall-clock cap between files
         try:
             if file.is_symlink() or not file.is_file() or file.stat().st_size > GREP_MAX_FILE_BYTES:
                 continue
@@ -471,6 +494,8 @@ def _python_matches(regex: "re.Pattern[str]", target: Path):
                     continue
             with open(file, encoding="utf-8", errors="replace") as fh:
                 for lineno, line in enumerate(fh, 1):
+                    if time.monotonic() > deadline:
+                        return  # SEC-004: and between lines
                     if regex.search(line[: GREP_MAX_LINE_CHARS * 5]):
                         yield str(file), lineno, line
         except OSError:
@@ -559,6 +584,9 @@ def _write_denied(requested: str, resolved: Path) -> str | None:
             return "Strand's own configuration and data directories are read-only to tools"
     if ".git" in resolved.parts:
         return "git internals are read-only to tools"
+    for part in (*Path(requested.replace("\\", "/")).parts, *resolved.parts):
+        if part.casefold() in WRITE_DENIED_DIR_NAMES:
+            return f"'{part}' holds auto-executing editor configuration and is read-only to tools"
     return None
 
 

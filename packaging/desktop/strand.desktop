@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Strand
+GenericName=Working Memory Console
+Comment=Strand desktop app: chat, diagnostics, calibration and Splices control deck
+Exec=strand
+Icon=strand
+Terminal=false
+Categories=Utility;Development;
+Keywords=ai;llm;memory;context;diagnostics;splices;
+StartupWMClass=strand
+StartupNotify=true

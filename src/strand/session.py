@@ -24,6 +24,7 @@ class ContextBlock:
     text: str
     entity_ids: frozenset[int]
     edge_ids: frozenset[int]
+    private: bool = False  # PRIV-002: rendered with private facts; replayed only when allowed
 
 
 @dataclass(slots=True)
@@ -197,14 +198,18 @@ class SessionLedger:
         text: str,
         entity_ids: Iterable[int],
         edge_ids: Iterable[int],
+        private: bool = False,
     ) -> None:
         """Store an injected block (ERG-CTX-005) so later turns can replay it.
+
+        `private` marks a block carrying private facts (PRIV-002): `replay_context` omits it
+        unless the replaying request also allows private data.
 
         Past `MAX_REPLAY_CHARS` the oldest blocks are dropped and their ids are un-seen, so the
         facts they carried are re-injected fresh the next time they are recalled.
         """
         state = self._touch(session_id)
-        state.context_blocks.append(ContextBlock(text, frozenset(entity_ids), frozenset(edge_ids)))
+        state.context_blocks.append(ContextBlock(text, frozenset(entity_ids), frozenset(edge_ids), bool(private)))
         # The Bedrock identity block (BEDROCK_ID) is pinned: it is never evicted, so the peer
         # stance survives the sliding window. The newest block is also always kept.
         while sum(len(b.text) for b in state.context_blocks) > MAX_REPLAY_CHARS:
@@ -216,7 +221,9 @@ class SessionLedger:
                 break
             self._unsee(state, state.context_blocks.pop(victim))
 
-    def replay_context(self, session_id: str, present_text: str, exclude: str = "") -> list[str]:
+    def replay_context(
+        self, session_id: str, present_text: str, exclude: str = "", allow_private: bool = False
+    ) -> list[str]:
         """Stored blocks that are not already in `present_text` (the client's system prompt).
 
         `exclude` is the block being injected this turn. Oldest first; unknown session -> [].
@@ -224,7 +231,11 @@ class SessionLedger:
         state = self._sessions.get(session_id)
         if state is None:
             return []
-        return [b.text for b in state.context_blocks if b.text != exclude and b.text not in present_text]
+        return [
+            b.text
+            for b in state.context_blocks
+            if b.text != exclude and b.text not in present_text and (allow_private or not b.private)
+        ]
 
     @staticmethod
     def _unsee(state: SessionState, block: ContextBlock) -> None:

@@ -617,8 +617,23 @@ def create_app(
     @app.post("/v1/backups/restore")
     async def restore_workspace_backup(request: Request) -> Response:
         """Undo one journaled workspace mutation (UI undo pill); same sandbox as the `restore_backup` tool."""
+        media_type = request.headers.get("content-type", "").split(";")[0].strip().lower()
+        if media_type != "application/json":  # SEC-005: no cross-origin "simple" POSTs
+            return _error(415, "Content-Type must be application/json", "invalid_request_error")
+        too_large = _error(413, f"Request body exceeds {MAX_PROBE_BYTES} bytes", "invalid_request_error")
         try:
-            body = await request.json()
+            declared = int(request.headers.get("content-length", "0"))
+        except ValueError:
+            declared = 0
+        if declared > MAX_PROBE_BYTES:
+            return too_large
+        received = bytearray()
+        async for chunk in request.stream():
+            received += chunk
+            if len(received) > MAX_PROBE_BYTES:
+                return too_large
+        try:
+            body = json.loads(bytes(received))
         except (ValueError, RecursionError):
             return _error(400, "Request body must be valid JSON", "invalid_request_error")
         backup_id = body.get("backup_id") if isinstance(body, dict) else None
@@ -821,7 +836,9 @@ def create_app(
         if not resolution_failed:
             # ERG-CTX-005: clients resend only user/assistant history, so replay earlier blocks
             # the ledger marked seen but the client's system prompt no longer carries.
-            replay = resolver.ledger.replay_context(session_id, _system_text(messages), exclude=delta)
+            replay = resolver.ledger.replay_context(
+                session_id, _system_text(messages), exclude=delta, allow_private=allow_private
+            )
             if replay:
                 delta = "\n\n".join([*replay, delta] if delta else replay)
                 logger.info("Replayed %d context block(s) session=%r", len(replay), session_id)

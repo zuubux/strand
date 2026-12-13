@@ -1,7 +1,7 @@
-# Strand Core user service (the daemon only; `strand` itself is reserved for the strand-splice desktop shell).
+# Strand Core user service (the daemon only; the `strand` desktop app is launched separately from strand.desktop).
 #
 # Setup (per user, no root needed):
-#   pip install --user .                      # installs `strand-core`, `strand-workbench` and strand.daemon
+#   pip install --user .                      # installs `strand-core`, `strand` and strand.daemon
 #   mkdir -p ~/.config/strand ~/.local/share/strand ~/.cache/strand
 #   mkdir -p ~/.config/systemd/user && cp packaging/systemd/strand.service ~/.config/systemd/user/
 #   systemctl --user daemon-reload

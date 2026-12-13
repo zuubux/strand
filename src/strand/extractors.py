@@ -12,6 +12,7 @@ import httpx
 
 from .common import extract_json, safe_exc, strip_think
 from .distill import USER_CONFIDENCE, USER_ORIGIN, Extraction
+from .grounding import corroborate_user_claims
 from .host import get_host_context
 from .logging import get_logger
 from .prompts import EXTRACTOR_SYSTEM_PROMPT
@@ -216,7 +217,8 @@ class LLMExtractor:
                     await client.aclose()
             reply.raise_for_status()
             content = reply.json()["choices"][0]["message"]["content"]
-            return parse_extraction(content if isinstance(content, str) else "")
+            # PRIV-003: edge shape alone never earns user_explicit; the user's own text must say it.
+            return corroborate_user_claims(parse_extraction(content if isinstance(content, str) else ""), query)
         except Exception as exc:
             logger.warning("local extractor failed: %s", safe_exc(exc))
             return parse_extraction("")

@@ -367,9 +367,9 @@ async def _seed_keychron(db, *, private: bool = False, aliases: bool = True, noi
         meta_q1["private"] = True
     k2 = await db.upsert_entity("Keychron K2 Pro", "system", "Keyboard", meta_k2 or None, origin="model_inferred", confidence=0.6)
     q1 = await db.upsert_entity("Keychron Q1 Max", "system", "Keyboard", meta_q1 or None, origin="model_inferred", confidence=0.6)
-    nic = await db.upsert_entity("Nic", "person", "Operator")
-    await db.upsert_edge(nic, k2, "considers", origin="model_inferred", confidence=0.6)
-    await db.upsert_edge(nic, q1, "recommends", origin="model_inferred", confidence=0.6)
+    alice = await db.upsert_entity("Alice", "person", "Operator")
+    await db.upsert_edge(alice, k2, "considers", origin="model_inferred", confidence=0.6)
+    await db.upsert_edge(alice, q1, "recommends", origin="model_inferred", confidence=0.6)
     if noise:  # higher-confidence single-token neighbours that used to fill the cap first
         for name in ("Pro Audio", "Pro Tools", "Pro Mode", "Pro Gear", "Max Power"):
             await db.upsert_entity(name, "concept", "noise")
@@ -426,7 +426,7 @@ def test_keychron_probe_returns_matches_and_edges(tmp_path):
 
     standalone, firmware, both = run(scenario())
     assert standalone[0]["name"] == "Keychron K2 Pro" and standalone[0]["confidence"] == 0.6
-    assert standalone[0]["edges"][0]["relation"] == "considers" and standalone[0]["edges"][0]["source"] == "Nic"
+    assert standalone[0]["edges"][0]["relation"] == "considers" and standalone[0]["edges"][0]["source"] == "Alice"
     assert firmware[0]["name"] == "Keychron K2 Pro"
     by_name = {m["name"]: m for m in both}
     assert {"Keychron K2 Pro", "Keychron Q1 Max"} <= set(by_name)
@@ -444,7 +444,7 @@ def test_keychron_resolve_injects_both_entities_and_edges(tmp_path):
     both, one = run(scenario())
     assert "- Keychron K2 Pro (system): Keyboard [inferred, confidence: 0.60]" in both
     assert "- Keychron Q1 Max (system): Keyboard [inferred, confidence: 0.60]" in both
-    assert "Nic -considers-> Keychron K2 Pro" in both and "Nic -recommends-> Keychron Q1 Max" in both
+    assert "Alice -considers-> Keychron K2 Pro" in both and "Alice -recommends-> Keychron Q1 Max" in both
     assert "Keychron K2 Pro (system)" in one
 
 

@@ -149,7 +149,7 @@ def test_upsert_entity_rejects_wrong_embedding_dimension(db_path):
     assert run(scenario()) == 0
 
 
-def test_upsert_edge_nic_owns_bmw(db_path):
+def test_upsert_edge_operator_owns_sedan(db_path):
     async def scenario():
         async with DatabaseManager(db_path) as db:
             operator_id = await db.upsert_entity("Operator", "person", "Owner")
@@ -185,7 +185,7 @@ def test_upsert_edge_enforces_foreign_keys(db_path):
     assert run(scenario()) == 1
 
 
-def test_get_entity_subgraph_returns_nic_owns_bmw(db_path):
+def test_get_entity_subgraph_returns_operator_owns_sedan(db_path):
     async def scenario():
         async with DatabaseManager(db_path) as db:
             operator_id = await db.upsert_entity("Operator", "person", "Owner")

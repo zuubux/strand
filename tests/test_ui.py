@@ -231,7 +231,7 @@ def test_qml_loads_offscreen(qapp):
     engine.rootContext().setContextProperty("bridge", b)
     engine.load(QUrl.fromLocalFile(str(MAIN_QML)))
     assert engine.rootObjects()
-    assert engine.rootObjects()[0].property("title") == "Strand Workbench"
+    assert engine.rootObjects()[0].property("title") == "Strand"
     engine.deleteLater()
 
 
@@ -959,6 +959,147 @@ def test_qml_settings_modal_open_close(qapp, home):
     assert win.property("settingsOpen") is False
     QMetaObject.invokeMethod(win, "openSettings")
     QMetaObject.invokeMethod(win, "closeSettings")  # backdrop / ✕ handler
+    assert win.property("settingsOpen") is False
+    engine.deleteLater()
+
+
+def _load_window_with_splices(b, sb):
+    from PySide6.QtCore import QUrl
+    from PySide6.QtQml import QQmlApplicationEngine
+    from PySide6.QtQuickControls2 import QQuickStyle
+
+    from strand.ui.app import MAIN_QML
+
+    QQuickStyle.setStyle("Basic")
+    engine = QQmlApplicationEngine()
+    engine.rootContext().setContextProperty("bridge", b)
+    engine.rootContext().setContextProperty("splicesBridge", sb)
+    engine.load(QUrl.fromLocalFile(str(MAIN_QML)))
+    assert engine.rootObjects()
+    return engine, engine.rootObjects()[0]
+
+
+def _fake_splices_bridge():
+    """A QObject stub with the `splicesBridge` surface SplicesTab.qml reads (no timers, no threads)."""
+    from PySide6.QtCore import Property, QObject, Slot
+
+    class FakeSplices(QObject):
+        def __init__(self):
+            super().__init__()
+            self.calls = []
+            self.items = [
+                {"name": "brief", "intent": "read", "description": "Situational brief", "enabled": True},
+                {"name": "react", "intent": "write", "description": "Reactive signal", "enabled": False},
+            ]
+            self.cards = [
+                {"kind": "brief", "title": "Brief", "ok": False, "headline": "boom",
+                 "payload": {"ok": False, "error": "boom"}},
+                {"kind": "lookup", "title": "Lookup", "ok": True, "headline": "0 entities, 0 episodes",
+                 "payload": {"ok": True, "query": "x", "entities": [], "episodes": [], "errors": []}},
+            ]
+
+        available = Property(bool, lambda self: True, constant=True)
+        splices = Property("QVariant", lambda self: self.items, constant=True)
+        spliceCount = Property(int, lambda self: 2, constant=True)
+        activeCount = Property(int, lambda self: 1, constant=True)
+        activeSummary = Property(str, lambda self: "1 of 2 active", constant=True)
+        busy = Property(bool, lambda self: False, constant=True)
+        busyLabel = Property(str, lambda self: "", constant=True)
+        message = Property(str, lambda self: "", constant=True)
+        feedCards = Property("QVariant", lambda self: self.cards, constant=True)
+
+        @Slot()
+        def refreshSplices(self):
+            self.calls.append(("refresh",))
+
+        @Slot(str, bool)
+        def toggleSplice(self, name, enabled):
+            self.calls.append(("toggle", name, enabled))
+
+        @Slot(str)
+        def quickLookup(self, query):
+            self.calls.append(("lookup", query))
+
+        @Slot(bool)
+        def runBrief(self, no_llm=False):
+            self.calls.append(("brief", no_llm))
+
+        @Slot()
+        def runHostTriage(self):
+            self.calls.append(("triage",))
+
+    return FakeSplices()
+
+
+def test_app_identity_is_strand():
+    from strand.ui import app as app_mod
+    from strand.ui import tray as tray_mod
+
+    assert app_mod.SETTINGS_APP == "strand"
+    assert tray_mod.instance_name() == f"strand-{os.getuid()}"
+    src = Path(app_mod.__file__).read_text()
+    assert 'setApplicationName("Strand")' in src and 'setDesktopFileName("strand")' in src
+
+
+def test_entrypoints_and_desktop_file():
+    import tomllib
+
+    root = Path(__file__).resolve().parents[1]
+    scripts = tomllib.loads((root / "pyproject.toml").read_text())["project"]["scripts"]
+    assert scripts["strand"] == "strand.ui.app:main"
+    assert scripts["strand-core"] == "strand.cli:main"
+    assert scripts["strand-workbench"] == "strand.ui.app:main"
+    desktop = (root / "packaging" / "desktop" / "strand.desktop").read_text()
+    for line in ("Name=Strand", "Exec=strand", "Icon=strand", "StartupWMClass=strand",
+                 "Terminal=false", "Categories=Utility;Development;"):
+        assert line in desktop.splitlines()
+    assert "NoDisplay" not in desktop
+    assert not (root / "packaging" / "desktop" / "strand-workbench.desktop").exists()
+    assert "strand-workbench" not in (root / "packaging" / "systemd" / "strand.service").read_text()
+
+
+def test_qml_calibration_tabs_without_splices_bridge(qapp, home):
+    from PySide6.QtCore import QMetaObject, Q_ARG
+
+    b = make_bridge(lambda r: httpx.Response(200, json={}), config=Config(upstream_api_key="k"))
+    engine, win = _load_window(b)  # no `splicesBridge` context property: must not raise
+    assert win.property("settingsTab") == 0
+    QMetaObject.invokeMethod(win, "openSettings")
+    assert win.findChild(object, "settingsTabBar") is not None
+    QMetaObject.invokeMethod(win, "selectSettingsTab", Q_ARG("QVariant", 1))
+    assert win.property("settingsTab") == 1
+    host = win.findChild(object, "splicesTabHost")
+    assert host is not None and host.property("visible") is True
+    assert host.property("bridgeReady") is False
+    assert win.findChild(object, "splicesUnavailable").property("visible") is True
+    QMetaObject.invokeMethod(win, "handleEscape")
+    assert win.property("settingsOpen") is False
+    QMetaObject.invokeMethod(win, "openSettings")
+    assert win.property("settingsTab") == 0  # reopening starts on Calibration
+    b.shutdown()
+    engine.deleteLater()
+
+
+def test_qml_splices_tab_with_bridge(qapp, home):
+    from PySide6.QtCore import Q_ARG, QMetaObject
+
+    sb = _fake_splices_bridge()
+    b = make_bridge(lambda r: httpx.Response(200, json={}), config=Config(upstream_api_key="k"))
+    engine, win = _load_window_with_splices(b, sb)
+    QMetaObject.invokeMethod(win, "openSettings")
+    assert ("refresh",) in sb.calls  # opening the modal refreshes the splices
+    sb.calls.clear()
+    QMetaObject.invokeMethod(win, "selectSettingsTab", Q_ARG("QVariant", 1))
+    assert sb.calls == [("refresh",)]  # switching to the Splices tab refreshes again
+    host = win.findChild(object, "splicesTabHost")
+    assert host.property("bridgeReady") is True and host.property("visible") is True
+    badge = win.findChild(object, "activeBadge")
+    assert badge is not None and badge.property("label") == "1 of 2 active"
+    assert len(host.property("spliceList")) == 2 and len(host.property("feed")) == 2
+    assert win.findChild(object, "lookupField").property("placeholderText") == "Quick lookup: entity or phrase..."
+    assert win.findChild(object, "noLlmBox") is not None and win.findChild(object, "spliceGrid") is not None
+    assert win.findChild(object, "splicesUnavailable").property("visible") is False
+    QMetaObject.invokeMethod(win, "handleEscape")
     assert win.property("settingsOpen") is False
     engine.deleteLater()
 
@@ -1714,7 +1855,7 @@ def test_signal_handlers_quit_app_and_restore(qapp):
 def test_single_instance_collision_wakes_primary(qapp):
     from strand.ui import app as app_mod
 
-    name = f"strand-workbench-test-{os.getpid()}"
+    name = f"strand-test-{os.getpid()}"
     primary = app_mod.SingleInstance(name)
     woken = []
     assert primary.acquire() is True
@@ -2051,24 +2192,24 @@ def test_complete_setup_writes_everything(qapp, home, monkeypatch):
 
     from strand.db import DatabaseManager
 
-    monkeypatch.setattr(bridge_mod, "get_host_context", lambda: {"user": "nic", "hostname": "ONYX", "os": "Linux"})
+    monkeypatch.setattr(bridge_mod, "get_host_context", lambda: {"user": "alice", "hostname": "workstation-01", "os": "Linux"})
     b = make_bridge(lambda r: httpx.Response(200, json={}))
     result = b.completeSetup({
         "provider": "gemini", "api_key": "AIza-test", "model": "gemini-3.6-flash", "endpoint_url": "",
-        "operator": "Nic", "telemetry": True, "roots": ["~/Projects", "~/Work Dir", "~/Projects"],
+        "operator": "Alice", "telemetry": True, "roots": ["~/Projects", "~/Work Dir", "~/Projects"],
     })
     assert result["ok"] is True
-    assert result["ready"] == "Systems ready, Nic. Anchored to ONYX with ~/Projects and ~/Work Dir in view. What are we getting into?"
+    assert result["ready"] == "Systems ready, Alice. Anchored to workstation-01 with ~/Projects and ~/Work Dir in view. What are we getting into?"
     path = home / ".config" / "strand" / "config.json"
     data = json.loads(path.read_text())
-    assert data["operator_name"] == "Nic" and data["enable_host_telemetry"] is True
+    assert data["operator_name"] == "Alice" and data["enable_host_telemetry"] is True
     assert data["workspace_roots"] == ["~/Projects", "~/Work Dir"]
     assert data["upstream_api_key"] == "AIza-test"
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
     dropin = home / ".config" / "systemd" / "user" / "strand.service.d" / "override.conf"
     text = dropin.read_text()
     assert "[Service]" in text and f'"-{home}/Work Dir"' in text and f"-{home}/Projects" in text
-    assert b.operatorName == "Nic" and b.isConfigured is True
+    assert b.operatorName == "Alice" and b.isConfigured is True
 
     async def edge():
         async with DatabaseManager(home / ".config" / "strand" / "memory.db") as db:
@@ -2079,12 +2220,12 @@ def test_complete_setup_writes_everything(qapp, home, monkeypatch):
             ) as cur:
                 return await cur.fetchall()
 
-    assert [tuple(r) for r in asyncio.run(edge())] == [("Nic", "ONYX", "user_explicit", 1.0)]
+    assert [tuple(r) for r in asyncio.run(edge())] == [("Alice", "workstation-01", "user_explicit", 1.0)]
 
 
 def test_complete_setup_validation_leaves_config_untouched(qapp, home):
     b = make_bridge(lambda r: httpx.Response(200, json={}))
-    base = {"provider": "gemini", "api_key": "k", "model": "m", "operator": "Nic", "roots": ["~/Projects"]}
+    base = {"provider": "gemini", "api_key": "k", "model": "m", "operator": "Alice", "roots": ["~/Projects"]}
     assert b.completeSetup({**base, "api_key": " "})["step"] == 2
     assert b.completeSetup({**base, "roots": []})["step"] == 4
     assert not (home / ".config" / "strand" / "config.json").exists()

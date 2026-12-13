@@ -11,7 +11,7 @@ ApplicationWindow {
     height: 1020
     minimumWidth: 420
     minimumHeight: 360
-    title: "Strand Workbench"
+    title: "Strand"
 
     color: Theme.canvasBackground
 
@@ -44,140 +44,13 @@ ApplicationWindow {
 
     readonly property string operatorName: bridge && bridge.operatorName ? bridge.operatorName : "Operator"
 
-    // Sleek compact action button shared by the settings modal.
-    component SleekButton: Button {
-        id: sleek
-        implicitHeight: 29
-        leftPadding: 14
-        rightPadding: 14
-        topPadding: 0
-        bottomPadding: 0
-        hoverEnabled: true
-        font.family: Theme.uiFontFamily
-        font.pixelSize: 12
-        font.weight: Font.Medium
-        font.letterSpacing: 0.3
-        HoverHandler { cursorShape: Qt.PointingHandCursor }
-        contentItem: Text {
-            text: sleek.text
-            font: sleek.font
-            color: root.textColor
-            horizontalAlignment: Text.AlignHCenter
-            verticalAlignment: Text.AlignVCenter
-            elide: Text.ElideRight
-        }
-        background: Rectangle {
-            radius: Theme.controlRadius
-            color: sleek.hovered ? Theme.controlHoverStrong : Theme.controlFill
-            border.width: 1
-            border.color: sleek.pressed ? Theme.brandAccent : (sleek.hovered ? Theme.controlBorderHover : Theme.controlBorder)
-            Behavior on color { ColorAnimation { duration: 120 } }
-            Behavior on border.color { ColorAnimation { duration: 120 } }
-        }
-    }
-
-    // One segment of the decay-horizon pill selector.
-    component SegmentButton: Button {
-        id: seg
-        property bool selected: false
-        Layout.fillWidth: true
-        implicitHeight: 28
-        topPadding: 0
-        bottomPadding: 0
-        hoverEnabled: true
-        font.family: Theme.uiFontFamily
-        font.pixelSize: 12
-        HoverHandler { cursorShape: Qt.PointingHandCursor }
-        contentItem: Text {
-            text: seg.text
-            font: seg.font
-            color: seg.selected ? root.textColor : root.dim
-            horizontalAlignment: Text.AlignHCenter
-            verticalAlignment: Text.AlignVCenter
-            elide: Text.ElideRight
-        }
-        background: Rectangle {
-            radius: 14
-            color: seg.selected ? Theme.controlHoverStrong : "transparent"
-            border.width: 1
-            border.color: seg.selected ? Theme.brandAccent : (seg.hovered ? Theme.borderMedium : "transparent")
-        }
-    }
-
-    // Consequence line under a privacy checkbox. Both texts are laid out and the taller one
-    // sets the height, so toggling never changes the card height or reflows its siblings.
-    component ConsequenceLabel: Item {
-        id: consequence
-        property bool active: false
-        property string checkedText: ""
-        property string uncheckedText: ""
-        property bool warnUnchecked: false
-        Layout.fillWidth: true
-        Layout.leftMargin: 24
-        Layout.preferredHeight: Math.max(checkedLabel.contentHeight, uncheckedLabel.contentHeight)
-        Label {
-            id: checkedLabel
-            width: parent.width
-            text: consequence.checkedText
-            visible: consequence.active
-            wrapMode: Text.WordWrap
-            color: root.dim
-            font.family: Theme.uiFontFamily
-            font.pixelSize: 11
-        }
-        Label {
-            id: uncheckedLabel
-            width: parent.width
-            text: consequence.uncheckedText
-            visible: !consequence.active
-            wrapMode: Text.WordWrap
-            color: consequence.warnUnchecked ? Theme.warnAccent : root.dim
-            font.family: Theme.uiFontFamily
-            font.pixelSize: 11
-        }
-    }
-
-    // Compact 16px checkbox with a recessed indicator and an emerald tick.
-    component CompactCheckBox: CheckBox {
-        id: cbox
-        spacing: 8
-        padding: 0
-        topPadding: 3
-        bottomPadding: 3
-        indicator: Rectangle {
-            x: cbox.leftPadding
-            y: cbox.topPadding + (cbox.availableHeight - height) / 2
-            width: 16
-            height: 16
-            radius: 3
-            color: Theme.fieldBackground
-            border.width: 1
-            border.color: cbox.checked || cbox.hovered ? Theme.checkboxBorderHover : Theme.borderMedium
-            Text {
-                anchors.centerIn: parent
-                visible: cbox.checked
-                text: "\u2713"
-                color: Theme.successAccent
-                font.family: Theme.uiFontFamily
-                font.pixelSize: 12
-                font.bold: true
-            }
-        }
-        contentItem: Text {
-            leftPadding: cbox.indicator.width + cbox.spacing
-            text: cbox.text
-            font.family: Theme.uiFontFamily
-            font.pixelSize: 12
-            color: root.textColor
-            verticalAlignment: Text.AlignVCenter
-        }
-    }
-
     font.family: Theme.uiFontFamily
 
     readonly property var diag: bridge ? bridge.diagnostics : null
     property bool drawerOpen: false
     property bool settingsOpen: false
+    // STRAND CALIBRATION tabs: 0 = Calibration, 1 = Splices (SplicesTab.qml).
+    property int settingsTab: 0
     // First run: no engine configured and nothing said yet -> Welcome Card replaces chat chrome.
     property bool welcomeDismissed: false
     readonly property bool welcomeActive: !welcomeDismissed && bridge ? (!bridge.isConfigured && transcript.count === 0) : false
@@ -201,9 +74,6 @@ ApplicationWindow {
     property bool wizardTelemetry: bridge ? bridge.hostTelemetryDefault : false
     property var wizardRoots: bridge ? bridge.workspaceRoots : ["~/Projects"]
     property bool wizardBusy: false
-    property string extractorMessage: ""
-    property bool extractorOk: false
-    property string routingMessage: ""
     // True while Up/Down is stepping through previously sent prompts.
     property bool browsingHistory: false
 
@@ -304,19 +174,22 @@ ApplicationWindow {
             return
         var c = bridge.getConfig()
         applyAppearance(c)
-        upstreamUrlEdit.text = c.upstream_url
-        upstreamModelBox.desired = c.model_default
-        upstreamModelBox.editText = c.model_default
-        apiKeyEdit.text = ""
-        apiKeyEdit.placeholderText = c.upstream_api_key_set ? "\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022  (anchored to disk 0600)" : "Enter upstream API key..."
-        extractorUrlEdit.text = c.extractor_url
-        extractorModelBox.editText = c.extractor_model
-        redactBox.checked = c.redact_secrets
+        var cal = settingsModal.calibration
+        cal.upstreamUrl = c.upstream_url
+        cal.upstreamDesired = c.model_default
+        cal.upstreamModelText = c.model_default
+        cal.apiKeyText = ""
+        cal.apiKeyPlaceholder = c.upstream_api_key_set ? "\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022  (anchored to disk 0600)" : "Enter upstream API key..."
+        cal.extractorUrl = c.extractor_url
+        cal.extractorModelText = c.extractor_model
+        cal.redactChecked = c.redact_secrets
         decayHorizon = !c.decay_enabled ? "permanent" : (c.decay_half_life_days <= 7.5 ? "sprint" : "balanced")
-        extractorMessage = ""
+        cal.extractorMessage = ""
         bridge.refreshActiveStance()
-        routingMessage = ""
+        cal.routingMessage = ""
+        settingsTab = 0
         settingsOpen = true
+        refreshSplices()
         bridge.probeExtractorModels(root.extractorProbeUrl())
         if (c.upstream_url && (c.upstream_api_key_set || root.isLocalUpstream(c.upstream_url)))
             bridge.probeUpstreamModels(c.upstream_url, "")
@@ -328,29 +201,30 @@ ApplicationWindow {
 
     // Debounced probe of the Settings upstream; an empty key lets the bridge use the stored one.
     function probeUpstream() {
-        var url = upstreamUrlEdit.text.trim()
+        var url = settingsModal.calibration.upstreamUrl.trim()
         if (url.length > 0)
-            bridge.probeUpstreamModels(url, apiKeyEdit.text.trim())
+            bridge.probeUpstreamModels(url, settingsModal.calibration.apiKeyText.trim())
     }
 
     // Extractor endpoint to probe: the typed URL, else the placeholder default (local Ollama).
     function extractorProbeUrl() {
-        var url = (extractorUrlEdit.text && extractorUrlEdit.text.trim().length > 0) ? extractorUrlEdit.text.trim() : "http://127.0.0.1:11434/v1"
+        var typed = settingsModal.calibration.extractorUrl
+        var url = (typed && typed.trim().length > 0) ? typed.trim() : "http://127.0.0.1:11434/v1"
         return url
     }
 
     function welcomeEndpoint() {
-        return welcomePreset.custom ? welcomeEndpointEdit.text.trim() : welcomePreset.url
+        return welcomePreset.custom ? welcomeCard.endpointText.trim() : welcomePreset.url
     }
 
     // Provider change: reset discovered models, apply the preset default; Ollama probes immediately.
     function selectWelcomeProvider(index) {
-        welcomeProbeTimer.stop()
+        welcomeCard.stopProbe()
         welcomeIndex = index
         welcomeProbed = false
         welcomeModels = []
         welcomeModel = welcomePreset.model
-        welcomeModelBox.editText = welcomeModel
+        welcomeCard.modelEditText = welcomeModel
         welcomeError = ""
         if (welcomePreset.provider === "ollama") {
             welcomeProbed = true
@@ -360,11 +234,11 @@ ApplicationWindow {
 
     // Debounced (400 ms) probe: a pasted key of >= 20 chars (and a URL for Custom) triggers discovery.
     function scheduleWelcomeProbe() {
-        welcomeProbeTimer.restart()
+        welcomeCard.restartProbe()
     }
 
     function probeWelcomeModels() {
-        var key = welcomeKeyEdit.text.trim()
+        var key = welcomeCard.keyText.trim()
         var url = welcomeEndpoint()
         if (welcomePreset.provider === "ollama" || key.length < 20 || url.length === 0)
             return
@@ -389,18 +263,18 @@ ApplicationWindow {
         }
         var i = list.indexOf(welcomeModel)
         if (i >= 0)
-            welcomeModelBox.currentIndex = i
-        welcomeModelBox.editText = welcomeModel
+            welcomeCard.modelIndex = i
+        welcomeCard.modelEditText = welcomeModel
     }
 
     function wizardCanAdvanceEngine() {
         var local = welcomePreset.provider === "ollama"
-        var model = (welcomeModelBox.editText || welcomeModel).trim()
-        if (!local && welcomeKeyEdit.text.trim().length === 0) {
+        var model = (welcomeCard.modelEditText || welcomeModel).trim()
+        if (!local && welcomeCard.keyText.trim().length === 0) {
             welcomeError = "Enter an API key to continue."
             return false
         }
-        if (welcomePreset.custom && welcomeEndpointEdit.text.trim().length === 0) {
+        if (welcomePreset.custom && welcomeCard.endpointText.trim().length === 0) {
             welcomeError = "Enter an endpoint URL to continue."
             return false
         }
@@ -444,8 +318,8 @@ ApplicationWindow {
         var local = welcomePreset.provider === "ollama"
         var result = bridge.completeSetup({
             provider: welcomePreset.provider,
-            api_key: local ? "" : welcomeKeyEdit.text,
-            model: (welcomeModelBox.editText || welcomeModel).trim(),
+            api_key: local ? "" : welcomeCard.keyText,
+            model: (welcomeCard.modelEditText || welcomeModel).trim(),
             endpoint_url: welcomeEndpoint(),
             operator: wizardName.trim(),
             telemetry: wizardTelemetry,
@@ -457,11 +331,23 @@ ApplicationWindow {
                 wizardStep = result.step
             return false
         }
-        welcomeKeyEdit.text = ""
+        welcomeCard.keyText = ""
         welcomeDismissed = true
         transcript.append({ role: "assistant", body: result.ready, pending: false, trail: "", mutations: "", attachments: "" })
         Qt.callLater(function() { input.forceActiveFocus() })
         return true
+    }
+
+    // Splices live in strand-splice; the bridge is absent in offscreen / mocked loads.
+    function refreshSplices() {
+        if (typeof splicesBridge !== "undefined" && splicesBridge)
+            splicesBridge.refreshSplices()
+    }
+
+    function selectSettingsTab(index) {
+        settingsTab = index
+        if (index === 1)
+            refreshSplices()
     }
 
     function closeSettings() {
@@ -1562,190 +1448,22 @@ ApplicationWindow {
         objectName: "drawerDismiss"
         anchors.fill: parent
         z: 95
-        enabled: telemetryDrawer.open
-        visible: telemetryDrawer.open
-        onClicked: telemetryDrawer.open = false
+        enabled: root.drawerOpen
+        visible: root.drawerOpen
+        onClicked: root.drawerOpen = false
     }
 
-    // Floating overlay sheet: sits over the right edge and never participates in the layout above.
-    Rectangle {
+    // Telemetry drawer (TelemetryDrawer.qml): floats over the right edge, never part of the layout.
+    TelemetryDrawer {
         id: telemetryDrawer
-        objectName: "drawer"
-        property alias open: root.drawerOpen
-        z: 100
-        width: 280
-        height: Math.round(parent.height * 0.7)
-        y: Math.round((parent.height - height) / 2)
-        // Slide progress (0 closed, 1 open) is the only animated value, so window resizes
-        // reflow x instantly; closed rests 80 px beyond the edge to hide any layout lag.
-        property real progress: root.drawerOpen ? 1 : 0
-        x: (parent.width + 80) + progress * ((parent.width - width - 12) - (parent.width + 80))
-        opacity: progress
-        visible: opacity > 0 && (root.drawerOpen || drawerSlideAnimation.running)
-        clip: true
-        radius: 16
-        // Near-opaque #0d1117 surface (0.96) so transcript text never ghosts through.
-        color: Theme.drawerSurface
-        border.color: Theme.controlBorder
-        border.width: 1
-        Behavior on progress {
-            NumberAnimation { id: drawerSlideAnimation; duration: 140; easing.type: Easing.OutCubic }
-        }
-
-        // Swallow stray clicks on the sheet so they never reach the dismiss scrim.
-        MouseArea { anchors.fill: parent; acceptedButtons: Qt.AllButtons }
-
-        Flickable {
-            anchors.fill: parent
-            anchors.margins: 14
-            contentWidth: width
-            contentHeight: fiberColumn.height
-            clip: true
-            boundsBehavior: Flickable.StopAtBounds
-
-            Column {
-                id: fiberColumn
-                width: parent.width
-                spacing: 12
-
-                Item {
-                    width: parent.width
-                    height: 24
-                    Label {
-                        anchors.verticalCenter: parent.verticalCenter
-                        text: "TELEMETRY"
-                        color: root.textColor
-                        font.family: Theme.uiFontFamily
-                        font.pixelSize: 12
-                        font.bold: true
-                        font.letterSpacing: 1.2
-                    }
-                    Rectangle {
-                        objectName: "drawerClose"
-                        anchors.right: parent.right
-                        anchors.rightMargin: -6
-                        anchors.verticalCenter: parent.verticalCenter
-                        width: 24
-                        height: 24
-                        radius: 12
-                        color: closeMouse.containsMouse ? Theme.controlHover : "transparent"
-                        Behavior on color { ColorAnimation { duration: 120 } }
-                        Label { anchors.centerIn: parent; text: "\u2715"; color: root.dim; font.pixelSize: 12 }
-                        MouseArea {
-                            id: closeMouse
-                            anchors.fill: parent
-                            hoverEnabled: true
-                            cursorShape: Qt.PointingHandCursor
-                            onClicked: root.drawerOpen = false
-                        }
-                    }
-                }
-
-                Repeater {
-                    model: !root.diag ? [] : [
-                        { title: "Pulse & Velocity", rows: [
-                            ["Time to first token", root.diag.ttft_ms + " ms"],
-                            ["Round-trip latency", root.diag.total_ms + " ms"],
-                            ["Throughput", root.diag.throughput]
-                        ] },
-                        { title: "Traversed Strands", rows: [
-                            ["Turn token overhead", "~" + root.diag.token_count + " tokens"],
-                            ["Session ledger", root.diag.ledger]
-                        ] },
-                        { title: "The Spool & Kernel", rows: [
-                            ["Kernel transport", root.diag.transport],
-                            ["Session ID", root.diag.sessionId]
-                        ] }
-                    ]
-                    delegate: Column {
-                        required property var modelData
-                        width: fiberColumn.width
-                        spacing: 6
-                        Label {
-                            text: modelData.title.toUpperCase()
-                            color: root.dim
-                            font.family: Theme.uiFontFamily
-                            font.pixelSize: 10
-                            font.letterSpacing: 1.0
-                        }
-                        Rectangle {
-                            width: parent.width
-                            height: cardColumn.height + 20
-                            radius: 8
-                            color: Theme.surfaceRecessed
-                            border.color: root.border
-                            border.width: 1
-                            Column {
-                                id: cardColumn
-                                x: 10
-                                y: 10
-                                width: parent.width - 20
-                                spacing: 8
-                                Repeater {
-                                    model: modelData.rows
-                                    delegate: Column {
-                                        required property var modelData
-                                        width: cardColumn.width
-                                        spacing: 1
-                                        Label { text: modelData[0]; color: root.dim; font.family: Theme.uiFontFamily; font.pixelSize: 10 }
-                                        TextEdit {
-                                            width: parent.width
-                                            readOnly: true
-                                            selectByMouse: true
-                                            wrapMode: TextEdit.WrapAnywhere
-                                            text: String(modelData[1])
-                                            color: root.textColor
-                                            font.family: Theme.monoFontFamily
-                                            font.pixelSize: 11
-                                            selectionColor: root.accent
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        open: root.drawerOpen
+        diag: root.diag
+        onCloseRequested: root.drawerOpen = false
     }
 
     Connections {
         target: bridge
-        function onExtractorStatusChanged(success, message) {
-            root.extractorOk = success
-            root.extractorMessage = message === "Connected" ? "Thread active" : message
-        }
-    }
-
-    // First-run setup wizard: four plates (Welcome, Engine, Identity, Workspace), centered until finished.
-    component WizardButton: Rectangle {
-        id: wb
-        property string label: ""
-        property bool primary: true
-        signal clicked()
-        implicitHeight: 40
-        implicitWidth: wbText.implicitWidth + 36
-        radius: 8
-        color: primary ? (wbMouse.containsMouse ? Qt.lighter(Theme.actionAccent, 1.1) : Theme.actionAccent)
-                       : (wbMouse.containsMouse ? Theme.controlHover : "transparent")
-        border.color: primary ? "transparent" : root.codeBorder
-        border.width: 1
-        Behavior on color { ColorAnimation { duration: 120 } }
-        Label {
-            id: wbText
-            anchors.centerIn: parent
-            text: wb.label
-            color: wb.primary ? Theme.onPrimaryText : root.textColor
-            font.pixelSize: 14
-            font.weight: Font.DemiBold
-        }
-        MouseArea {
-            id: wbMouse
-            anchors.fill: parent
-            hoverEnabled: true
-            cursorShape: Qt.PointingHandCursor
-            onClicked: wb.clicked()
-        }
+        function onAvailableModelsChanged() { root.applyWelcomeModels() }
     }
 
     FileDialog {
@@ -1763,7 +1481,7 @@ ApplicationWindow {
         anchors.fill: parent
         z: 50
         keys: ["text/uri-list"]
-        enabled: !root.settingsOpen && !telemetryDrawer.open
+        enabled: !root.settingsOpen && !root.drawerOpen
         onDropped: function(drop) {
             if (drop.hasUrls)
                 root.attachDropped(drop.urls)
@@ -1797,367 +1515,30 @@ ApplicationWindow {
         }
     }
 
-    FolderDialog {
-        id: wizardFolderDialog
-        title: "Add a workspace folder"
-        onAccepted: root.addWizardRoot(bridge.folderPath(selectedFolder.toString()))
-    }
-
-    Rectangle {
+    // First-run setup wizard (WelcomeWizard.qml): this window owns the state, the wizard renders it.
+    WelcomeWizard {
         id: welcomeCard
-        objectName: "welcomeCard"
-        z: 90
-        anchors.centerIn: parent
-        width: Math.min(parent.width - 48, 680)
-        height: welcomeColumn.implicitHeight + 72
-        radius: 16
-        color: Theme.artifactBackground
-        border.color: Theme.controlBorder
-        border.width: 1
-        opacity: root.welcomeActive ? 1 : 0
-        visible: opacity > 0
-        Behavior on opacity { NumberAnimation { duration: 320; easing.type: Easing.OutCubic } }
-
-        ColumnLayout {
-            id: welcomeColumn
-            anchors.left: parent.left
-            anchors.right: parent.right
-            anchors.top: parent.top
-            anchors.margins: 36
-            spacing: 14
-
-            Label {
-                objectName: "wizardStepLabel"
-                visible: root.wizardStep > 1
-                text: "STEP " + root.wizardStep + " OF 4"
-                color: root.dim
-                font.pixelSize: 11
-                font.bold: true
-                font.letterSpacing: 1.2
-            }
-
-            // ---- Plate 1: Welcome ----
-            ColumnLayout {
-                id: plateWelcome
-                objectName: "wizardPlate1"
-                visible: root.wizardStep === 1
-                Layout.fillWidth: true
-                spacing: 14
-
-                Image {
-                    objectName: "wizardLogo"
-                    source: bridge ? bridge.logoUrl : ""
-                    sourceSize.width: 192
-                    sourceSize.height: 192
-                    Layout.preferredWidth: 96
-                    Layout.preferredHeight: 96
-                    Layout.alignment: Qt.AlignHCenter
-                    fillMode: Image.PreserveAspectFit
-                    smooth: true
-                    mipmap: true
-                }
-                Label {
-                    text: "Hi, I'm Strand."
-                    color: root.textColor
-                    font.pixelSize: 28
-                    font.weight: Font.DemiBold
-                    Layout.alignment: Qt.AlignHCenter
-                }
-                Label {
-                    text: "A local, private memory companion for your workstation."
-                    color: root.textColor
-                    font.pixelSize: 15
-                    wrapMode: Text.WordWrap
-                    horizontalAlignment: Text.AlignHCenter
-                    Layout.fillWidth: true
-                }
-                Label {
-                    text: "Let's set a few things up so we can get right to work."
-                    color: root.dim
-                    font.pixelSize: 13
-                    wrapMode: Text.WordWrap
-                    horizontalAlignment: Text.AlignHCenter
-                    Layout.fillWidth: true
-                }
-                WizardButton {
-                    objectName: "wizardStart"
-                    label: "Get Started \u2192"
-                    Layout.alignment: Qt.AlignHCenter
-                    Layout.topMargin: 10
-                    Layout.preferredWidth: 220
-                    onClicked: root.wizardNext()
-                }
-            }
-
-            // ---- Plate 2: Inference engine ----
-            ColumnLayout {
-                id: plateEngine
-                objectName: "wizardPlate2"
-                visible: root.wizardStep === 2
-                Layout.fillWidth: true
-                spacing: 12
-
-                Label {
-                    text: "Choose an inference engine"
-                    color: root.textColor
-                    font.pixelSize: 22
-                    font.weight: Font.DemiBold
-                }
-                Label {
-                    text: "Strand sends your prompts to this model. Local Ollama keeps everything on this machine."
-                    color: root.dim
-                    font.pixelSize: 13
-                    wrapMode: Text.WordWrap
-                    Layout.fillWidth: true
-                }
-
-                ComboBox {
-                    id: welcomeProviderBox
-                    objectName: "welcomeProviderBox"
-                    Layout.fillWidth: true
-                    model: root.welcomePresets
-                    textRole: "label"
-                    currentIndex: 0
-                    font.pixelSize: 13
-                    onActivated: root.selectWelcomeProvider(currentIndex)
-                }
-
-                TextField {
-                    id: welcomeEndpointEdit
-                    objectName: "welcomeEndpointEdit"
-                    visible: root.welcomePreset.custom === true
-                    Layout.fillWidth: true
-                    placeholderText: "Endpoint URL (e.g. http://127.0.0.1:8000/v1)"
-                    color: root.textColor
-                    selectionColor: root.accent
-                    font.family: Theme.monoFontFamily
-                    font.pixelSize: 12
-                    leftPadding: 10
-                    rightPadding: 10
-                    background: Rectangle { radius: Theme.controlRadius; color: Theme.fieldBackground; border.color: root.codeBorder; border.width: 1 }
-                    onTextChanged: root.scheduleWelcomeProbe()
-                    onAccepted: root.wizardNext()
-                }
-
-                TextField {
-                    id: welcomeKeyEdit
-                    objectName: "welcomeKeyEdit"
-                    visible: root.welcomePreset.provider !== "ollama"
-                    Layout.fillWidth: true
-                    echoMode: TextInput.Password
-                    placeholderText: "API key"
-                    color: root.textColor
-                    selectionColor: root.accent
-                    font.family: Theme.monoFontFamily
-                    font.pixelSize: 12
-                    leftPadding: 10
-                    rightPadding: 10
-                    background: Rectangle { radius: Theme.controlRadius; color: Theme.fieldBackground; border.color: root.codeBorder; border.width: 1 }
-                    onTextChanged: root.scheduleWelcomeProbe()
-                    onAccepted: root.wizardNext()
-                }
-
-                ComboBox {
-                    id: welcomeModelBox
-                    objectName: "welcomeModelBox"
-                    Layout.fillWidth: true
-                    editable: true
-                    model: root.welcomeModels
-                    font.family: Theme.monoFontFamily
-                    font.pixelSize: 12
-                    onActivated: root.welcomeModel = currentText
-                    onEditTextChanged: if (activeFocus) root.welcomeModel = editText
-                    Component.onCompleted: editText = root.welcomeModel
-                }
-
-                Label {
-                    objectName: "welcomeProbeStatus"
-                    visible: text.length > 0
-                    text: !root.welcomeProbed ? ""
-                        : bridge.isProbingModels ? "Probing available models..."
-                        : bridge.probeStatus === "success" ? "\u2713 Found " + bridge.availableModels.length + " models"
-                        : bridge.probeStatus === "failed" ? "Could not auto-detect models (enter manually)"
-                        : ""
-                    color: root.dim
-                    font.pixelSize: 11
-                    Layout.fillWidth: true
-                }
-
-                Timer {
-                    id: welcomeProbeTimer
-                    interval: 400
-                    repeat: false
-                    onTriggered: root.probeWelcomeModels()
-                }
-                Connections {
-                    target: bridge
-                    function onAvailableModelsChanged() { root.applyWelcomeModels() }
-                }
-            }
-
-            // ---- Plate 3: Operator identity & telemetry ----
-            ColumnLayout {
-                id: plateIdentity
-                objectName: "wizardPlate3"
-                visible: root.wizardStep === 3
-                Layout.fillWidth: true
-                spacing: 12
-
-                Label {
-                    text: "What should Strand call you?"
-                    color: root.textColor
-                    font.pixelSize: 22
-                    font.weight: Font.DemiBold
-                    wrapMode: Text.WordWrap
-                    Layout.fillWidth: true
-                }
-                TextField {
-                    id: wizardNameEdit
-                    objectName: "wizardNameEdit"
-                    Layout.fillWidth: true
-                    placeholderText: "Your name"
-                    color: root.textColor
-                    selectionColor: root.accent
-                    font.pixelSize: 14
-                    leftPadding: 10
-                    rightPadding: 10
-                    maximumLength: 64
-                    background: Rectangle { radius: Theme.controlRadius; color: Theme.fieldBackground; border.color: root.codeBorder; border.width: 1 }
-                    Component.onCompleted: text = root.wizardName
-                    onTextChanged: root.wizardName = text
-                    onAccepted: root.wizardNext()
-                }
-                CheckBox {
-                    id: wizardTelemetryBox
-                    objectName: "wizardTelemetryBox"
-                    text: "Share local hardware specs with model"
-                    checked: root.wizardTelemetry
-                    onToggled: root.wizardTelemetry = checked
-                    contentItem: Label {
-                        text: wizardTelemetryBox.text
-                        color: root.textColor
-                        font.pixelSize: 14
-                        leftPadding: wizardTelemetryBox.indicator.width + 8
-                        verticalAlignment: Text.AlignVCenter
-                    }
-                }
-                Label {
-                    text: "Off by default. When off, the model only sees your hostname, not your OS, CPU or RAM."
-                    color: root.dim
-                    font.pixelSize: 12
-                    wrapMode: Text.WordWrap
-                    Layout.fillWidth: true
-                }
-            }
-
-            // ---- Plate 4: Approved workspace roots ----
-            ColumnLayout {
-                id: plateRoots
-                objectName: "wizardPlate4"
-                visible: root.wizardStep === 4
-                Layout.fillWidth: true
-                spacing: 10
-
-                Label {
-                    text: "Where may Strand read?"
-                    color: root.textColor
-                    font.pixelSize: 22
-                    font.weight: Font.DemiBold
-                }
-                Label {
-                    text: "Strand only looks at files inside these folders, and only when you ask."
-                    color: root.dim
-                    font.pixelSize: 13
-                    wrapMode: Text.WordWrap
-                    Layout.fillWidth: true
-                }
-                Repeater {
-                    model: root.wizardRoots
-                    delegate: Rectangle {
-                        required property int index
-                        required property string modelData
-                        Layout.fillWidth: true
-                        Layout.preferredHeight: 38
-                        radius: Theme.controlRadius
-                        color: Theme.fieldBackground
-                        border.color: root.codeBorder
-                        border.width: 1
-                        RowLayout {
-                            anchors.fill: parent
-                            anchors.leftMargin: 10
-                            anchors.rightMargin: 6
-                            Label {
-                                Layout.fillWidth: true
-                                text: modelData
-                                elide: Text.ElideMiddle
-                                color: root.textColor
-                                font.family: Theme.monoFontFamily
-                                font.pixelSize: 12
-                            }
-                            Rectangle {
-                                objectName: "wizardRemoveRoot"
-                                Layout.preferredWidth: 26
-                                Layout.preferredHeight: 26
-                                radius: 13
-                                color: removeMouse.containsMouse ? Theme.controlHover : "transparent"
-                                Label { anchors.centerIn: parent; text: "\u2715"; color: root.dim; font.pixelSize: 12 }
-                                MouseArea {
-                                    id: removeMouse
-                                    anchors.fill: parent
-                                    hoverEnabled: true
-                                    cursorShape: Qt.PointingHandCursor
-                                    onClicked: root.removeWizardRoot(index)
-                                }
-                            }
-                        }
-                    }
-                }
-                WizardButton {
-                    objectName: "wizardAddFolder"
-                    label: "[+ Add Folder]"
-                    primary: false
-                    onClicked: wizardFolderDialog.open()
-                }
-            }
-
-            Label {
-                objectName: "welcomeError"
-                visible: root.welcomeError.length > 0
-                text: root.welcomeError
-                color: Theme.warnAccent
-                font.pixelSize: 12
-                wrapMode: Text.WordWrap
-                Layout.fillWidth: true
-            }
-
-            // Navigation for plates 2-4.
-            RowLayout {
-                objectName: "wizardNav"
-                visible: root.wizardStep > 1
-                Layout.fillWidth: true
-                Layout.topMargin: 6
-                spacing: 10
-                WizardButton {
-                    objectName: "wizardBack"
-                    label: "\u2190 Back"
-                    primary: false
-                    onClicked: root.wizardBack()
-                }
-                Item { Layout.fillWidth: true }
-                WizardButton {
-                    objectName: "wizardNext"
-                    visible: root.wizardStep < 4
-                    label: "Next \u2192"
-                    onClicked: root.wizardNext()
-                }
-                WizardButton {
-                    objectName: "wizardFinish"
-                    visible: root.wizardStep === 4
-                    label: "Finish & Anchor"
-                    onClicked: root.finishSetup()
-                }
-            }
-        }
+        active: root.welcomeActive
+        step: root.wizardStep
+        presets: root.welcomePresets
+        preset: root.welcomePreset
+        models: root.welcomeModels
+        probed: root.welcomeProbed
+        errorText: root.welcomeError
+        modelName: root.welcomeModel
+        operatorName: root.wizardName
+        telemetry: root.wizardTelemetry
+        roots: root.wizardRoots
+        onNextRequested: root.wizardNext()
+        onBackRequested: root.wizardBack()
+        onFinishRequested: root.finishSetup()
+        onProviderSelected: function(index) { root.selectWelcomeProvider(index) }
+        onModelChosen: function(name) { root.welcomeModel = name }
+        onNameEdited: function(value) { root.wizardName = value }
+        onTelemetryToggled: function(value) { root.wizardTelemetry = value }
+        onRootAdded: function(path) { root.addWizardRoot(path) }
+        onRootRemoved: function(index) { root.removeWizardRoot(index) }
+        onProbeDue: root.probeWelcomeModels()
     }
 
     // Settings modal: dim backdrop (click to dismiss) beneath a centered card stack.
@@ -2172,615 +1553,17 @@ ApplicationWindow {
         Rectangle { anchors.fill: parent; color: Theme.overlayBackdrop }
     }
 
-    Rectangle {
+    SettingsModal {
         id: settingsModal
-        objectName: "settingsModal"
-        z: 110
-        visible: root.settingsOpen && !root.welcomeActive
-        width: Math.min(parent.width - 64, 960)
-        height: Math.min(parent.height - 48, 640)
-        anchors.centerIn: parent
-        radius: 16
-        color: Theme.modalSurface
-        border.color: Theme.modalBorder
-        border.width: 1
-
-        // Swallow clicks on the card so they never reach the dismiss backdrop.
-        MouseArea { anchors.fill: parent; acceptedButtons: Qt.AllButtons }
-
-        ColumnLayout {
-            anchors.fill: parent
-            anchors.margins: 18
-            spacing: 12
-
-            RowLayout {
-                Layout.fillWidth: true
-                Label {
-                    Layout.fillWidth: true
-                    text: "STRAND CALIBRATION"
-                    color: root.textColor
-                    font.family: Theme.uiFontFamily
-                    font.pixelSize: 12
-                    font.bold: true
-                    font.letterSpacing: 1.2
-                }
-                Rectangle {
-                    objectName: "settingsClose"
-                    width: 24
-                    height: 24
-                    radius: 12
-                    color: settingsCloseMouse.containsMouse ? Theme.controlHover : "transparent"
-                    Label { anchors.centerIn: parent; text: "\u2715"; color: root.dim; font.pixelSize: 12 }
-                    MouseArea {
-                        id: settingsCloseMouse
-                        anchors.fill: parent
-                        hoverEnabled: true
-                        cursorShape: Qt.PointingHandCursor
-                        onClicked: root.closeSettings()
-                    }
-                }
-            }
-
-            RowLayout {
-                Layout.fillWidth: true
-                Layout.fillHeight: true
-                spacing: 12
-
-                // Column 1: identity, persona & privacy
-                ColumnLayout {
-                    Layout.fillWidth: true
-                    Layout.preferredWidth: 1
-                    Layout.fillHeight: true
-                    spacing: 12
-
-                    // Panel A: active stance (read-only mirror of learned directives)
-                    Rectangle {
-                        Layout.fillWidth: true
-                        Layout.fillHeight: true
-                        Layout.minimumHeight: 110
-                        radius: 10
-                        color: Theme.surfaceRecessed
-                        border.color: Theme.subtleBorder
-                        ColumnLayout {
-                            anchors.fill: parent
-                            anchors.margins: 14
-                            spacing: 6
-                            Label {
-                                objectName: "stanceTitle"
-                                text: "ACTIVE STANCE"
-                                color: root.textColor
-                                font.family: Theme.uiFontFamily
-                                font.pixelSize: 12
-                                font.bold: true
-                                font.letterSpacing: 1.0
-                            }
-                            Label {
-                                Layout.fillWidth: true
-                                text: "Learned interaction style and behavioral guardrails."
-                                wrapMode: Text.WordWrap
-                                color: root.dim
-                                opacity: 0.8
-                                font.family: Theme.uiFontFamily
-                                font.pixelSize: 11
-                            }
-                            Flow {
-                                id: stanceList
-                                objectName: "stanceList"
-                                Layout.fillWidth: true
-                                Layout.fillHeight: true
-                                Layout.topMargin: 6
-                                spacing: 6
-                                clip: true
-                                visible: (bridge ? bridge.activeStanceNodes : []).length > 0
-                                Repeater {
-                                    model: (bridge ? bridge.activeStanceNodes : [])
-                                    delegate: Rectangle {
-                                        id: stancePill
-                                        objectName: "stancePill"
-                                        readonly property bool explicitKind: modelData.kind === "explicit"
-                                        readonly property string fullSummary: modelData.summary
-                                        implicitWidth: Math.min(pillLabel.implicitWidth + 20, stanceList.width)
-                                        implicitHeight: pillLabel.implicitHeight + 8
-                                        radius: 11
-                                        color: explicitKind ? Qt.rgba(245 / 255, 158 / 255, 11 / 255, 0.14) : Qt.rgba(56 / 255, 189 / 255, 248 / 255, 0.14)
-                                        border.width: 1
-                                        border.color: explicitKind ? Qt.rgba(245 / 255, 158 / 255, 11 / 255, 0.28) : Qt.rgba(56 / 255, 189 / 255, 248 / 255, 0.28)
-                                        Label {
-                                            id: pillLabel
-                                            objectName: "stancePillLabel"
-                                            anchors.centerIn: parent
-                                            width: parent.width - 20
-                                            horizontalAlignment: Text.AlignHCenter
-                                            elide: Text.ElideRight
-                                            text: modelData.label
-                                            color: stancePill.explicitKind ? "#f59e0b" : "#38bdf8"
-                                            font.family: Theme.uiFontFamily
-                                            font.pixelSize: 11
-                                            font.weight: Font.Medium
-                                        }
-                                        HoverHandler {
-                                            id: pillHover
-                                        }
-                                        ToolTip.visible: pillHover.hovered && modelData.summary !== modelData.label
-                                        ToolTip.delay: 300
-                                        ToolTip.text: modelData.summary
-                                    }
-                                }
-                            }
-                            Label {
-                                id: stancePlaceholder
-                                objectName: "stancePlaceholder"
-                                Layout.fillWidth: true
-                                Layout.fillHeight: true
-                                Layout.topMargin: 6
-                                visible: (bridge ? bridge.activeStanceNodes : []).length === 0
-                                text: "Adapting to your workflow. Standing directives and stylistic preferences will appear here as Strand learns your habits."
-                                wrapMode: Text.WordWrap
-                                color: root.dim
-                                font.family: Theme.uiFontFamily
-                                font.pixelSize: 12
-                                font.italic: true
-                                lineHeight: 1.25
-                            }
-                        }
-                    }
-
-                    // Panel B: memory & privacy invariants
-                    Rectangle {
-                        Layout.fillWidth: true
-                        Layout.preferredHeight: privacyColumn.implicitHeight + 28
-                        radius: 10
-                        color: Theme.surfaceRecessed
-                        border.color: Theme.subtleBorder
-                        ColumnLayout {
-                            id: privacyColumn
-                            anchors.left: parent.left
-                            anchors.right: parent.right
-                            anchors.top: parent.top
-                            anchors.margins: 14
-                            spacing: 2
-                            Label {
-                                text: "FIBER RETENTION & BOUNDARIES"
-                                color: root.textColor
-                                font.family: Theme.uiFontFamily
-                                font.pixelSize: 12
-                                font.bold: true
-                                font.letterSpacing: 1.0
-                            }
-                            CompactCheckBox {
-                                id: redactBox
-                                objectName: "redactBox"
-                                Layout.topMargin: 6
-                                text: "Thread Secret Redaction"
-                                onToggled: root.persist({ redact_secrets: checked })
-                            }
-                            ConsequenceLabel {
-                                active: redactBox.checked
-                                warnUnchecked: true
-                                checkedText: "Scrub API keys, passwords, and tokens before sending prompts."
-                                uncheckedText: "Warning: Credentials and tokens are stored raw and may reach external models."
-                            }
-                            CompactCheckBox {
-                                id: webSearchBox
-                                objectName: "webSearchBox"
-                                Layout.topMargin: 4
-                                text: "Ground with Live Web Search"
-                                checked: bridge.webSearchEnabled
-                                onToggled: bridge.setWebSearchEnabled(checked)
-                            }
-                            Label {
-                                Layout.fillWidth: true
-                                Layout.leftMargin: 24
-                                text: "Allow models to consult a local web search tool (DuckDuckGo) for real-time facts. Increases latency; search snippets are never saved to memory."
-                                wrapMode: Text.WordWrap
-                                color: root.dim
-                                font.family: Theme.uiFontFamily
-                                font.pixelSize: 11
-                            }
-                            Label {
-                                Layout.topMargin: 16
-                                text: "FIBER DECAY"
-                                color: root.dim
-                                font.family: Theme.uiFontFamily
-                                font.pixelSize: 11
-                                font.capitalization: Font.AllUppercase
-                                font.letterSpacing: 1.0
-                            }
-                            RowLayout {
-                                objectName: "decayHorizon"
-                                Layout.fillWidth: true
-                                Layout.topMargin: 2
-                                spacing: 6
-                                SegmentButton {
-                                    objectName: "horizonSprint"
-                                    text: "Sprint"
-                                    selected: root.decayHorizon === "sprint"
-                                    onClicked: root.selectHorizon("sprint")
-                                }
-                                SegmentButton {
-                                    objectName: "horizonBalanced"
-                                    text: "Balanced"
-                                    selected: root.decayHorizon === "balanced"
-                                    onClicked: root.selectHorizon("balanced")
-                                }
-                                SegmentButton {
-                                    objectName: "horizonPermanent"
-                                    text: "Permanent"
-                                    selected: root.decayHorizon === "permanent"
-                                    onClicked: root.selectHorizon("permanent")
-                                }
-                            }
-                            Label {
-                                objectName: "horizonWhisper"
-                                Layout.fillWidth: true
-                                Layout.topMargin: 8
-                                Layout.minimumHeight: 30
-                                wrapMode: Text.WordWrap
-                                color: root.dim
-                                font.family: Theme.uiFontFamily
-                                font.pixelSize: 11
-                                text: root.decayHorizon === "sprint" ? "Fast-moving work: unreferenced strands drop from active recall after ~2–3 weeks."
-                                    : (root.decayHorizon === "balanced" ? "Standard working memory: unreferenced strands fade from active recall after ~2–3 months unless mentioned."
-                                    : "Static archive: time is paused and all strands keep their baseline weight indefinitely.")
-                            }
-                        }
-                    }
-
-                    // Panel C: compact theme plate
-                    Rectangle {
-                        id: themeCard
-                        objectName: "themeCard"
-                        Layout.fillWidth: true
-                        Layout.preferredHeight: themeColumn.implicitHeight + 28
-                        radius: 10
-                        color: Theme.surfaceRecessed
-                        border.color: Theme.subtleBorder
-                        ColumnLayout {
-                            id: themeColumn
-                            anchors.left: parent.left
-                            anchors.right: parent.right
-                            anchors.top: parent.top
-                            anchors.margins: 14
-                            spacing: 2
-                            Label {
-                                text: "THEME"
-                                color: root.textColor
-                                font.family: Theme.uiFontFamily
-                                font.pixelSize: 12
-                                font.bold: true
-                                font.capitalization: Font.AllUppercase
-                                font.letterSpacing: 1.0
-                            }
-                            RowLayout {
-                                objectName: "themeSelector"
-                                Layout.fillWidth: true
-                                Layout.topMargin: 6
-                                spacing: 6
-                                SegmentButton {
-                                    objectName: "themeObsidian"
-                                    text: "Obsidian"
-                                    selected: Theme.uiTheme === "obsidian"
-                                    onClicked: root.selectAppearance("ui_theme", "obsidian")
-                                }
-                                SegmentButton {
-                                    objectName: "themeGraphite"
-                                    text: "Graphite"
-                                    selected: Theme.uiTheme === "graphite"
-                                    onClicked: root.selectAppearance("ui_theme", "graphite")
-                                }
-                                SegmentButton {
-                                    objectName: "themeDaylight"
-                                    text: "Daylight"
-                                    selected: Theme.uiTheme === "daylight"
-                                    onClicked: root.selectAppearance("ui_theme", "daylight")
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // Column 2: upstream routing & local extractor
-                ColumnLayout {
-                    Layout.fillWidth: true
-                    Layout.preferredWidth: 1
-                    Layout.fillHeight: true
-                    spacing: 12
-
-                    // Panel A: upstream frontier routing
-                    Rectangle {
-                        Layout.fillWidth: true
-                        Layout.fillHeight: true
-                        radius: 10
-                        color: Theme.surfaceRecessed
-                        border.color: Theme.subtleBorder
-                        ColumnLayout {
-                            anchors.fill: parent
-                            anchors.margins: 14
-                            spacing: 4
-                            Label {
-                                text: "UPSTREAM ROUTING"
-                                color: root.textColor
-                                font.family: Theme.uiFontFamily
-                                font.pixelSize: 12
-                                font.bold: true
-                                font.letterSpacing: 1.0
-                            }
-                            Label {
-                                Layout.topMargin: 4
-                                text: "API ENDPOINT URL"
-                                color: root.dim
-                                font.family: Theme.uiFontFamily
-                                font.pixelSize: 11
-                                font.letterSpacing: 0.5
-                            }
-                            TextField {
-                                id: upstreamUrlEdit
-                                objectName: "upstreamUrlEdit"
-                                Layout.fillWidth: true
-                                placeholderText: "https://generativelanguage.googleapis.com/v1beta/openai"
-                                color: root.textColor
-                                selectionColor: root.accent
-                                font.family: Theme.monoFontFamily
-                                font.pixelSize: 12
-                                leftPadding: 10
-                                rightPadding: 10
-                                background: Rectangle { radius: Theme.controlRadius; color: Theme.fieldBackground; border.color: root.codeBorder; border.width: 1 }
-                                onTextEdited: upstreamProbeTimer.restart()
-                            }
-                            Label {
-                                Layout.topMargin: 4
-                                text: "UPSTREAM API KEY"
-                                color: root.dim
-                                font.family: Theme.uiFontFamily
-                                font.pixelSize: 11
-                                font.letterSpacing: 0.5
-                            }
-                            TextField {
-                                id: apiKeyEdit
-                                objectName: "apiKeyEdit"
-                                Layout.fillWidth: true
-                                echoMode: TextInput.Password
-                                placeholderText: "Enter upstream API key..."
-                                color: root.textColor
-                                selectionColor: root.accent
-                                font.family: Theme.monoFontFamily
-                                font.pixelSize: 12
-                                leftPadding: 10
-                                rightPadding: 10
-                                background: Rectangle { radius: Theme.controlRadius; color: Theme.fieldBackground; border.color: root.codeBorder; border.width: 1 }
-                                onTextEdited: if (text.length >= 20) upstreamProbeTimer.restart()
-                            }
-                            Label {
-                                Layout.topMargin: 4
-                                text: "DEFAULT MODEL"
-                                color: root.dim
-                                font.family: Theme.uiFontFamily
-                                font.pixelSize: 11
-                                font.letterSpacing: 0.5
-                            }
-                            ComboBox {
-                                id: upstreamModelBox
-                                objectName: "upstreamModelBox"
-                                Layout.fillWidth: true
-                                editable: true
-                                model: (bridge ? bridge.availableUpstreamModels : [])
-                                font.family: Theme.monoFontFamily
-                                font.pixelSize: 12
-                                property string desired: ""
-                                // Free typing stays possible for custom models or when offline.
-                                onActivated: desired = currentText
-                                onEditTextChanged: if (activeFocus) desired = editText
-                                function applyDetected() {
-                                    var list = (bridge ? bridge.availableUpstreamModels : [])
-                                    var keep = desired
-                                    if (list.length > 0) {
-                                        var i = keep ? list.indexOf(keep) : -1
-                                        currentIndex = i
-                                    }
-                                    editText = keep
-                                }
-                                Connections {
-                                    target: bridge
-                                    function onAvailableUpstreamModelsChanged() {
-                                        upstreamModelBox.applyDetected()
-                                    }
-                                }
-                            }
-                            Label {
-                                id: upstreamModelsStatus
-                                objectName: "upstreamModelsStatus"
-                                visible: text.length > 0
-                                text: !bridge ? ""
-                                    : bridge.isProbingUpstreamModels ? "Probing upstream models..."
-                                    : bridge.upstreamProbeStatus === "success" && bridge.availableUpstreamModels.length > 0
-                                    ? "\u2713 Detected " + bridge.availableUpstreamModels.length + " upstream models"
-                                    : bridge.upstreamProbeStatus === "failed" || bridge.upstreamProbeStatus === "success"
-                                    ? "Could not auto-detect models (enter manually)"
-                                    : ""
-                                color: (bridge && bridge.availableUpstreamModels.length > 0) ? root.diffAdded : root.dim
-                                font.pixelSize: 11
-                                Layout.fillWidth: true
-                            }
-                            Timer {
-                                id: upstreamProbeTimer
-                                interval: 400
-                                repeat: false
-                                onTriggered: root.probeUpstream()
-                            }
-                            Item { Layout.fillHeight: true }
-                            RowLayout {
-                                Layout.fillWidth: true
-                                spacing: 12
-                                Label {
-                                    id: routingStatus
-                                    objectName: "routingStatus"
-                                    Layout.fillWidth: true
-                                    horizontalAlignment: Text.AlignRight
-                                    text: root.routingMessage
-                                    color: root.routingMessage === "Route spliced" ? root.diffAdded : root.diffRemoved
-                                    font.pixelSize: 11
-                                }
-                                SleekButton {
-                                    objectName: "saveRouting"
-                                    text: "Save Routing"
-                                    onClicked: {
-                                        root.routingMessage = root.persist({
-                                            upstream_url: upstreamUrlEdit.text,
-                                            model_default: upstreamModelBox.editText.trim(),
-                                            upstream_api_key: apiKeyEdit.text
-                                        }) ? "Route spliced" : "Save failed"
-                                        apiKeyEdit.text = ""
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    // Panel C: local fiber weaver
-                    Rectangle {
-                        Layout.fillWidth: true
-                        Layout.preferredHeight: extractorColumn.implicitHeight + 28
-                        radius: 10
-                        color: Theme.surfaceRecessed
-                        border.color: Theme.subtleBorder
-                        ColumnLayout {
-                            id: extractorColumn
-                            anchors.left: parent.left
-                            anchors.right: parent.right
-                            anchors.top: parent.top
-                            anchors.margins: 14
-                            spacing: 4
-                            Label {
-                                text: "LOCAL FIBER WEAVER"
-                                color: root.textColor
-                                font.family: Theme.uiFontFamily
-                                font.pixelSize: 12
-                                font.bold: true
-                                font.letterSpacing: 1.0
-                            }
-                            Label {
-                                Layout.topMargin: 4
-                                text: "OLLAMA / LOCAL SLM ENDPOINT"
-                                color: root.dim
-                                font.family: Theme.uiFontFamily
-                                font.pixelSize: 11
-                                font.letterSpacing: 0.5
-                            }
-                            Label {
-                                Layout.fillWidth: true
-                                text: "Local background SLM that weaves raw turns into relational strands."
-                                wrapMode: Text.WordWrap
-                                color: root.dim
-                                opacity: 0.8
-                                font.family: Theme.uiFontFamily
-                                font.pixelSize: 11
-                            }
-                            Label {
-                                Layout.topMargin: 4
-                                text: "ENDPOINT URL"
-                                color: root.dim
-                                font.family: Theme.uiFontFamily
-                                font.pixelSize: 11
-                                font.letterSpacing: 0.5
-                            }
-                            TextField {
-                                id: extractorUrlEdit
-                                objectName: "extractorUrlEdit"
-                                Layout.fillWidth: true
-                                placeholderText: "http://127.0.0.1:11434/v1"
-                                color: root.textColor
-                                selectionColor: root.accent
-                                font.family: Theme.monoFontFamily
-                                font.pixelSize: 12
-                                leftPadding: 10
-                                rightPadding: 10
-                                background: Rectangle { radius: Theme.controlRadius; color: Theme.fieldBackground; border.color: root.codeBorder; border.width: 1 }
-                                // Saved on blur/Enter; Test Connection saves too.
-                                onEditingFinished: root.persist({ extractor_url: text })
-                            }
-                            Label {
-                                Layout.topMargin: 4
-                                text: "EXTRACTOR MODEL"
-                                color: root.dim
-                                font.family: Theme.uiFontFamily
-                                font.pixelSize: 11
-                                font.letterSpacing: 0.5
-                            }
-                            ComboBox {
-                                id: extractorModelBox
-                                objectName: "extractorModelBox"
-                                Layout.fillWidth: true
-                                editable: true
-                                model: (bridge ? bridge.availableExtractorModels : [])
-                                font.family: Theme.monoFontFamily
-                                font.pixelSize: 12
-                                // Free typing stays possible for custom endpoints or when offline.
-                                onActivated: root.persist({ extractor_model: currentText })
-                                onAccepted: root.persist({ extractor_model: editText })
-                                onActiveFocusChanged: if (!activeFocus && settingsOpen) root.persist({ extractor_model: editText })
-                                function applyDetected() {
-                                    var list = (bridge ? bridge.availableExtractorModels : [])
-                                    if (list.length === 0)
-                                        return
-                                    var configured = bridge.getConfig().extractor_model
-                                    var i = configured ? list.indexOf(configured) : -1
-                                    if (i >= 0) {
-                                        currentIndex = i
-                                    } else if (!configured || configured.length === 0) {
-                                        currentIndex = 0
-                                    }
-                                    if (i >= 0 || !configured || configured.length === 0)
-                                        editText = list[currentIndex]
-                                    else
-                                        editText = configured
-                                }
-                                Connections {
-                                    target: bridge
-                                    function onAvailableExtractorModelsChanged() {
-                                        extractorModelBox.applyDetected()
-                                    }
-                                }
-                            }
-                            Label {
-                                objectName: "extractorModelsStatus"
-                                visible: text.length > 0
-                                text: (bridge ? bridge.extractorProbeStatus : "") === "success" && (bridge ? bridge.availableExtractorModels : []).length > 0
-                                    ? "\u2713 Detected " + (bridge ? bridge.availableExtractorModels : []).length + " local models"
-                                    : (bridge ? bridge.extractorProbeStatus : "") === "failed" || ((bridge ? bridge.extractorProbeStatus : "") === "success" && (bridge ? bridge.availableExtractorModels : []).length === 0)
-                                    ? "Ollama offline (start with 'ollama serve')"
-                                    : ""
-                                color: (bridge ? bridge.availableExtractorModels : []).length > 0 ? root.diffAdded : root.dim
-                                font.pixelSize: 11
-                                Layout.fillWidth: true
-                            }
-                            RowLayout {
-                                Layout.fillWidth: true
-                                spacing: 12
-                                Label {
-                                    objectName: "extractorStatus"
-                                    Layout.fillWidth: true
-                                    horizontalAlignment: Text.AlignRight
-                                    text: root.extractorMessage
-                                    color: root.extractorOk ? root.diffAdded : (root.extractorMessage === "Testing\u2026" ? root.dim : root.diffRemoved)
-                                    font.pixelSize: 11
-                                }
-                                SleekButton {
-                                    objectName: "testConnection"
-                                    text: "Test Connection"
-                                    onClicked: {
-                                        root.persist({ extractor_url: extractorUrlEdit.text, extractor_model: extractorModelBox.editText })
-                                        root.extractorOk = false
-                                        root.extractorMessage = "Testing\u2026"
-                                        var targetUrl = (extractorUrlEdit.text && extractorUrlEdit.text.trim().length > 0) ? extractorUrlEdit.text.trim() : "http://127.0.0.1:11434/v1"
-                                        bridge.testExtractor(targetUrl)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        open: root.settingsOpen
+        suppressed: root.welcomeActive
+        currentTab: root.settingsTab
+        decayHorizon: root.decayHorizon
+        onTabSelected: function(index) { root.selectSettingsTab(index) }
+        onCloseRequested: root.closeSettings()
+        onHorizonSelected: function(name) { root.selectHorizon(name) }
+        onAppearanceSelected: function(key, value) { root.selectAppearance(key, value) }
+        onUpstreamProbeDue: root.probeUpstream()
     }
 
     Rectangle {

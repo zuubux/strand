@@ -1,6 +1,6 @@
 # Strand UX & Ergonomics Observations Log
 
-This document tracks real-world friction points, visual bugs, design observations, and security/packaging findings captured during dogfooding sessions on ONYX.
+This document tracks real-world friction points, visual bugs, design observations, and security/packaging findings captured during dogfooding sessions on a development workstation.
 
 ---
 
@@ -396,3 +396,4 @@ This document tracks real-world friction points, visual bugs, design observation
 * **Component:** `pyproject.toml`, `src/strand/cli.py`, `src/strand/ui/app.py`, `packaging/`, `scripts/`
 * **Symptom:** This package installed `~/.local/bin/strand` and `strand-gui`, colliding with the user-facing `strand` front door planned for `strand-splice`.
 * **Resolution:** Console scripts are now `strand-core` and `strand-workbench`. `argparse` `prog` is `strand-core`; the workbench window, application name, desktop file name and `StartupWMClass` are `Strand Workbench` / `strand-workbench`; the workbench has no system tray (the tray belongs to `strand-splice`). `packaging/desktop/strand-workbench.desktop` replaces `strand.desktop`, the installer removes the legacy launcher, and `scripts/strand` became `scripts/strand-core`. Systemd unit name, socket path, XDG directories and DB schema are unchanged. Existing installs must re-run `scripts/install.sh`; the unit `ExecStart` is rewritten.
+* **Historical note (unification):** the two-window split recorded here (`strand-workbench` in this repo, the `strand` tray/window in `strand-splice`) was later unified into a single `strand` desktop/tray app in this repo (ROADMAP `UNIFY-001`). `strand-core` stays the headless CLI, `strand-splice` became a pure CLI + `strand_splice.core` library, and only `src/strand/ui/` imports it. The `strand-workbench`-has-no-tray and `strand-splice`-owns-the-tray statements above describe the superseded layout.

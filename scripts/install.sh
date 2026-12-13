@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Strand automated per-user installer (idempotent, no root).
 # Usage: ./scripts/install.sh [--editable] [--core-only] [--splice-dir PATH]
-# Default: full suite (strand-core, strand-workbench and the strand-splice desktop shell).
+# Default: full suite (strand-core, the strand desktop app and strand-splice).
 set -euo pipefail
 
 EDITABLE=0
@@ -110,9 +110,9 @@ BIN_DIR="$HOME/.local/bin"
 
 # --- Desktop assets ---------------------------------------------------------
 info "Installing desktop entry and icon"
-# Drop the legacy launcher this package used to own (`strand` is reserved for strand-splice).
-rm -f "$HOME/.local/share/applications/strand.desktop"
-install -m 0644 "$REPO_DIR/packaging/desktop/strand-workbench.desktop" "$HOME/.local/share/applications/strand-workbench.desktop"
+# Drop the retired pre-unification launcher; `strand.desktop` is the sole visible entry.
+rm -f "$HOME/.local/share/applications/strand-workbench.desktop"
+install -m 0644 "$REPO_DIR/packaging/desktop/strand.desktop" "$HOME/.local/share/applications/strand.desktop"
 install -m 0644 "$REPO_DIR/packaging/icons/strand.svg" "$HOME/.local/share/icons/hicolor/scalable/apps/strand.svg"
 
 refresh_caches
@@ -157,7 +157,7 @@ fi
 info "Running strand-core doctor"
 "$BIN_DIR/strand-core" doctor || echo "warning: strand-core doctor reported problems; see output above." >&2
 
-# --- strand-splice (desktop shell & tray) -----------------------------------
+# --- strand-splice (headless library + CLI; the desktop shell is `strand` above) ---
 if [ "$CORE_ONLY" -eq 0 ]; then
     if [ -z "$SPLICE_DIR" ]; then
         command -v git >/dev/null 2>&1 || die "git not found; needed to clone strand-splice. Install git or pass --splice-dir / --core-only."
@@ -166,15 +166,14 @@ if [ "$CORE_ONLY" -eq 0 ]; then
         git clone --depth 1 "$SPLICE_URL" "$TMP_DIR/strand-splice" || die "failed to clone strand-splice."
         SPLICE_DIR="$TMP_DIR/strand-splice"
     fi
-    info "Installing strand-splice[ui] via pipx"
+    # strand-splice is not on PyPI: inject it from the local/cloned checkout into the `strand`
+    # venv (so the Splices tab can import it) and expose its CLI; never resolved from the index.
+    info "Injecting strand-splice (headless) into the strand pipx environment"
     if [ "$EDITABLE" -eq 1 ]; then
-        pipx install --force --editable "$SPLICE_DIR[ui]"
+        pipx inject --force --include-apps --editable strand "$SPLICE_DIR"
     else
-        pipx install --force "$SPLICE_DIR[ui]"
+        pipx inject --force --include-apps strand "$SPLICE_DIR"
     fi
-    info "Installing strand desktop launcher and icon"
-    install -m 0644 "$SPLICE_DIR/packaging/desktop/strand.desktop" "$HOME/.local/share/applications/strand.desktop"
-    install -m 0644 "$SPLICE_DIR/packaging/icons/strand.svg" "$HOME/.local/share/icons/hicolor/scalable/apps/strand.svg"
     refresh_caches
 fi
 
@@ -183,7 +182,7 @@ case ":$PATH:" in
     *) echo "note: $BIN_DIR is not on PATH; run 'pipx ensurepath' and restart your shell." ;;
 esac
 if [ "$CORE_ONLY" -eq 1 ]; then
-    info "Done (core only). Try: strand-core chat   |   strand-workbench"
+    info "Done (core only). Try: strand-core chat   |   strand"
 else
-    info "Done. Try: strand (desktop app & tray)   |   strand-core chat   |   strand-workbench"
+    info "Done. Try: strand (desktop app & tray)   |   strand-core chat"
 fi

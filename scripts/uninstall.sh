@@ -19,11 +19,11 @@ if [ "$(id -u)" -eq 0 ]; then
     exit 1
 fi
 
-echo "==> Terminating running strand-workbench instances..."
+echo "==> Terminating running strand desktop instances..."
 pkill -u "$USER" -f "strand-workbench" 2>/dev/null || true
+pkill -u "$USER" -f "strand.ui.app" 2>/dev/null || true
 
 info "Removing strand-splice desktop shell"
-pkill -u "$USER" -f "strand_splice.ui.app" 2>/dev/null || true
 pkill -u "$USER" -x "strand" 2>/dev/null || true
 if command -v pipx >/dev/null 2>&1; then
     pipx uninstall strand-splice 2>/dev/null || true

@@ -1,4 +1,4 @@
-"""Launcher for the Strand Workbench reference window (`strand-workbench` / `python -m strand.ui`)."""
+"""Launcher for the unified Strand desktop/tray app (`strand`, alias `strand-workbench`, `python -m strand.ui`)."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ MAIN_QML = QML_DIR / "main.qml"
 
 
 SETTINGS_ORG = "strand"
-SETTINGS_APP = "strand-workbench"
+SETTINGS_APP = "strand"
 GEOMETRY_KEY = "window/geometry"
 WIDTH_KEY = "window/width"
 HEIGHT_KEY = "window/height"
@@ -146,75 +146,51 @@ def ensure_stdio() -> None:
             setattr(sys, name, open(os.devnull, "w", encoding="utf-8"))  # noqa: SIM115
 
 
-WAKE_COMMAND = b"ACTIVATE"
 WAKE_TIMEOUT_MS = 500
+TRIGGER_LINGER_MS = 1500  # keep the one-shot process alive long enough for the toast to show
+TRIGGER_TIMEOUT_MS = 120_000
+PULSE_FIRST_CHECK_MS = 10_000
 
 
 def instance_name() -> str:
-    """Per-user local-socket name guarding against concurrent `strand-workbench` instances."""
-    import os
+    """Per-user local-socket name (`strand-<uid>`) guarding against concurrent instances."""
+    from strand.ui.tray import instance_name as _name
 
-    return f"strand-workbench-{os.getuid()}"
+    return _name()
 
 
 def notify_existing_instance(name: str, timeout_ms: int = WAKE_TIMEOUT_MS) -> bool:
-    """Send ACTIVATE to a live primary instance; False if nobody is listening on `name`."""
-    from PySide6.QtNetwork import QLocalSocket
+    """Send `show` to a live primary instance; False if nobody is listening on `name`."""
+    from strand.ui.tray import CMD_SHOW, send_command
 
-    sock = QLocalSocket()
-    sock.connectToServer(name)
-    if not sock.waitForConnected(timeout_ms):
-        return False
-    sock.write(WAKE_COMMAND)
-    sock.waitForBytesWritten(timeout_ms)
-    sock.disconnectFromServer()
-    if sock.state() != QLocalSocket.LocalSocketState.UnconnectedState:
-        sock.waitForDisconnected(timeout_ms)
-    return True
+    return send_command(name, CMD_SHOW, timeout_ms)
 
 
 class SingleInstance:
-    """Primary-instance guard: a QLocalServer that relays wake messages to `on_activate`."""
+    """Primary-instance guard: a QLocalServer that relays `show` messages to `on_activate`."""
 
     def __init__(self, name: str) -> None:
         self.name = name
         self.server = None
         self.on_activate = None
-        self._sockets: list = []
 
     def acquire(self) -> bool:
         """True if this process is now the primary instance; False if another one answered."""
-        from PySide6.QtNetwork import QLocalServer
+        from strand.ui.tray import InstanceServer
 
         if notify_existing_instance(self.name):
             return False
-        QLocalServer.removeServer(self.name)  # nobody answered: clear a stale socket file
-        server = QLocalServer()
-        server.setSocketOptions(QLocalServer.SocketOption.UserAccessOption)
-        if not server.listen(self.name):
+        server = InstanceServer(self.name, self._on_command)
+        if not server.listen():
             return False
-        server.newConnection.connect(self._on_connection)
         self.server = server
         return True
 
-    def _on_connection(self) -> None:
-        while self.server is not None and self.server.hasPendingConnections():
-            sock = self.server.nextPendingConnection()
-            self._sockets.append(sock)
-            sock.readyRead.connect(lambda s=sock: self._on_ready(s))
-            sock.disconnected.connect(lambda s=sock: self._drop(s))
-            if sock.bytesAvailable():
-                self._on_ready(sock)
+    def _on_command(self, command: str) -> None:
+        from strand.ui.tray import CMD_SHOW
 
-    def _on_ready(self, sock) -> None:
-        data = bytes(sock.readAll().data())
-        if data.strip() == WAKE_COMMAND and self.on_activate is not None:
+        if command == CMD_SHOW and self.on_activate is not None:
             self.on_activate()
-
-    def _drop(self, sock) -> None:
-        if sock in self._sockets:
-            self._sockets.remove(sock)
-        sock.deleteLater()
 
     def close(self) -> None:
         if self.server is not None:
@@ -264,37 +240,105 @@ def install_signal_handlers(app):
     return handle
 
 
+def parse_args(argv):
+    """Parse Strand's own flags; unknown (Qt) arguments are passed through untouched."""
+    import argparse
+
+    from strand.ui.tray import TRIGGERS
+
+    parser = argparse.ArgumentParser(prog="strand", description="Strand desktop interface.")
+    parser.add_argument("--minimized", "--tray", dest="minimized", action="store_true",
+                        help="start hidden in the system tray (when a tray is available)")
+    parser.add_argument("--trigger", choices=TRIGGERS, default=None,
+                        help="run a splice once via the running instance (or standalone with a desktop alert)")
+    return parser.parse_known_args(list(argv))
+
+
+def run_standalone_trigger(app, splices, controller, tray) -> int:
+    """No running instance: run `react` once in-process, toast only on signal, then exit."""
+    from PySide6.QtCore import QTimer
+
+    if not splices.available:
+        print("strand: --trigger needs the strand-splice package", file=sys.stderr)
+        return 1
+    app.setQuitOnLastWindowClosed(False)
+    if tray is not None:
+        tray.show()
+    splices.notificationRequested.connect(controller.show_message)
+    finished = QTimer()
+    finished.setSingleShot(True)
+    finished.timeout.connect(app.quit)
+    splices.busyChanged.connect(
+        lambda: splices.idle and not finished.isActive() and finished.start(TRIGGER_LINGER_MS)
+    )
+    QTimer.singleShot(TRIGGER_TIMEOUT_MS, app.quit)
+    splices.triggerReact()
+    code = app.exec()
+    splices.shutdown()
+    if tray is not None:
+        tray.hide()
+    return int(code)
+
+
 def main(argv: list[str] | None = None) -> int:
     ensure_stdio()
     from PySide6.QtCore import QTimer, QUrl
     from PySide6.QtGui import QIcon
-    from PySide6.QtWidgets import QApplication
     from PySide6.QtQml import QQmlApplicationEngine
     from PySide6.QtQuickControls2 import QQuickStyle
+    from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
+    from strand.ui import tray as tray_mod
     from strand.ui.bridge import Bridge
+    from strand.ui.splices_bridge import SplicesBridge
 
-    args = sys.argv if argv is None else argv
+    full = list(sys.argv if argv is None else argv)
+    args, qt_args = parse_args(full[1:])
     QQuickStyle.setStyle("Basic")  # fully custom-styled controls; no native-style overrides
-    app = QApplication(args)
-    app.setApplicationName("Strand Workbench")
-    app.setDesktopFileName("strand-workbench")  # Wayland app_id -> strand-workbench.desktop
-    app.setWindowIcon(QIcon.fromTheme("strand", QIcon(fallback_icon_path())))
-    app.setQuitOnLastWindowClosed(True)  # window-only workbench: closing the window ends app.exec()
-    guard = SingleInstance(instance_name())
-    if not guard.acquire():
-        return 0  # another instance was woken; exit before creating a second window
+    app = QApplication.instance() or QApplication(full[:1] + qt_args)
+    app.setApplicationName("Strand")
+    app.setDesktopFileName("strand")  # Wayland app_id -> strand.desktop
+    icon = QIcon.fromTheme("strand", QIcon(fallback_icon_path()))
+    app.setWindowIcon(icon)
+
+    name = tray_mod.instance_name()
+    command = tray_mod.trigger_command(args.trigger) if args.trigger else tray_mod.CMD_SHOW
+    if tray_mod.send_command(name, command, WAKE_TIMEOUT_MS):
+        return 0  # a running instance has been told what to do
+
+    tray_available = bool(QSystemTrayIcon.isSystemTrayAvailable())
+    tray = tray_mod.make_tray(icon)
+    splices = SplicesBridge()
+
+    if args.trigger:
+        ctl = tray_mod.TrayController(app, None, None, splices, tray, tray_available=tray_available)
+        return run_standalone_trigger(app, splices, ctl, tray)
+
+    app.setQuitOnLastWindowClosed(True)  # replaced by TrayController.install when a tray exists
     bridge = Bridge()
     engine = QQmlApplicationEngine()
     egress_guard = install_egress_guard(engine)  # noqa: F841 - kept alive with the engine
     engine.rootContext().setContextProperty("bridge", bridge)
+    engine.rootContext().setContextProperty("splicesBridge", splices)
     engine.load(QUrl.fromLocalFile(str(MAIN_QML)))
     if not engine.rootObjects():
-        print("strand-workbench: failed to load main.qml", file=sys.stderr)
+        print("strand: failed to load main.qml", file=sys.stderr)
         return 1
     window = engine.rootObjects()[0]
     settings = make_settings()
     restore_window(window, settings, app.platformName())
+
+    ctl = tray_mod.TrayController(
+        app, window, bridge, splices, tray, tray_available=tray_available,
+        activation_trigger=QSystemTrayIcon.ActivationReason.Trigger,
+    )
+    ctl.install(QMenu())
+    tray_mod.install_close_guard(window, ctl)  # close hides to the tray while one is active
+    server = tray_mod.InstanceServer(name, ctl.handle_command)
+    if not server.listen():
+        print("strand: could not open the single-instance socket", file=sys.stderr)
+    if args.minimized and ctl.hide_on_close:
+        window.hide()  # start in the tray; `show` or a tray click brings the window back
 
     def persist() -> None:
         try:
@@ -310,26 +354,28 @@ def main(argv: list[str] | None = None) -> int:
     window.heightChanged.connect(timer.start)
     app.aboutToQuit.connect(persist)
     app.aboutToQuit.connect(bridge.shutdown)  # cancel and join every strand-ui-io worker
-    # Qt Quick's `closing` carries a QQuickCloseEvent* PySide cannot convert; a lambda that
-    # accepts arguments (even `*_`) still receives it and raises TypeError, so take none.
+    app.aboutToQuit.connect(splices.shutdown)
     signal_handle = install_signal_handlers(app)  # noqa: F841 - kept alive for the app lifetime
 
     def on_closing() -> None:
+        # Only reached when the close guard let the close through (no tray): quit for real.
         bridge.shutdown()
+        splices.shutdown()
         app.quit()
 
     window.closing.connect(on_closing)
 
-    def wake() -> None:
-        window.show()
-        window.raise_()
-        window.requestActivate()
-
-    guard.on_activate = wake
+    splices.refreshSplices()
+    if tray_available:
+        splices.startPulseWatch()
+        QTimer.singleShot(PULSE_FIRST_CHECK_MS, splices.checkPulse)
     bridge.checkConnection()
     code = app.exec()
-    guard.close()
+    server.close()
     bridge.shutdown()  # idempotent; guarantees no worker thread outlives exec()
+    splices.shutdown()
+    if tray is not None:
+        tray.hide()
     engine.deleteLater()
     return int(code)
 

@@ -10,10 +10,8 @@ from __future__ import annotations
 import asyncio
 import codecs
 import dataclasses
-import getpass
 import json
 import os
-import re
 import shutil
 import sqlite3
 import stat
@@ -23,7 +21,7 @@ import threading
 import time
 import uuid
 from collections import deque
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -60,9 +58,107 @@ from strand.tools.workspace import (
 )
 from strand.onboarding import seed_operator_anchor
 from strand.onboarding import operator_name as anchor_operator_name
+from strand.ui.markdown import (
+    COMMAND_RE,
+    FENCE_RE,
+    HELP_TEXT,
+    IMAGE_RE,
+    KV_LINE_RE,
+    PARAGRAPH_SPLIT_RE,
+    PIVOT_RE,
+    TABLE_LINE_RE,
+    is_diff_block,
+    neutralize_images,
+    parse_command,
+    split_blocks,
+    split_markdown,
+)
+from strand.ui.models import (
+    LIGHTWEIGHT_KEYWORDS,
+    NON_CHAT_MODEL_RE,
+    _extractor_sort_key,
+    _HEAVY_MODEL_WORDS,
+    _LOCAL_LIGHT_WORDS,
+    _model_sort_key,
+    _model_words,
+    parse_model_names,
+    pick_lightweight_model,
+)
+from strand.ui.setup_support import (
+    DEFAULT_MODEL,
+    DROPIN_MARKER,
+    UDS_BASE_URL,
+    _tilde,
+    _write_systemd_dropin,
+    operator_name,
+    resolve_endpoint,
+    resolve_model,
+    status_label,
+)
+from strand.ui.streams import (
+    CHARS_PER_TOKEN,
+    GROUNDING_HEADER_NAME,
+    GROUNDING_RE,
+    MAX_MUTATION_RECORDS,
+    MAX_WORD_CHARS,
+    MUTATION_OPS,
+    MUTATIONS_HEADER_NAME,
+    PACE_INTERVAL_MS,
+    PACE_TOKENS_PER_SEC,
+    grounding_summary,
+    parse_grounding,
+    parse_mutations,
+    parse_sse_line,
+)
 
-DEFAULT_MODEL = "gpt-4o-mini"
-UDS_BASE_URL = "http://strand"
+__all__ = [
+    "Bridge",
+    "CHARS_PER_TOKEN",
+    "COMMAND_RE",
+    "DEFAULT_MODEL",
+    "DROPIN_MARKER",
+    "FENCE_RE",
+    "GROUNDING_HEADER_NAME",
+    "GROUNDING_RE",
+    "HELP_TEXT",
+    "IMAGE_RE",
+    "KV_LINE_RE",
+    "LIGHTWEIGHT_KEYWORDS",
+    "MAX_MUTATION_RECORDS",
+    "MAX_WORD_CHARS",
+    "MUTATIONS_HEADER_NAME",
+    "MUTATION_OPS",
+    "NON_CHAT_MODEL_RE",
+    "PACE_INTERVAL_MS",
+    "PACE_TOKENS_PER_SEC",
+    "PARAGRAPH_SPLIT_RE",
+    "PIVOT_RE",
+    "TABLE_LINE_RE",
+    "UDS_BASE_URL",
+    "_HEAVY_MODEL_WORDS",
+    "_LOCAL_LIGHT_WORDS",
+    "_extractor_sort_key",
+    "_model_sort_key",
+    "_model_words",
+    "_tilde",
+    "_write_systemd_dropin",
+    "grounding_summary",
+    "is_diff_block",
+    "neutralize_images",
+    "operator_name",
+    "parse_command",
+    "parse_grounding",
+    "parse_model_names",
+    "parse_mutations",
+    "parse_sse_line",
+    "pick_lightweight_model",
+    "resolve_endpoint",
+    "resolve_model",
+    "split_blocks",
+    "split_markdown",
+    "status_label",
+]
+
 CHAT_PATH = "/v1/chat/completions"
 PRIVATE_HEADER = "X-Strand-Allow-Private"
 HISTORY_LIMIT = 100
@@ -74,7 +170,6 @@ MAX_STAGE_BYTES = 25 * 1024 * 1024  # largest out-of-workspace file copied into 
 EXTRACTOR_TIMEOUT = 1.5
 MODEL_PROBE_TIMEOUT = 3.0
 EXTRACTOR_TAGS_TIMEOUT = 2.0
-NON_CHAT_MODEL_RE = re.compile(r"embed|bge|whisper|tts|dall-e|moderation", re.IGNORECASE)
 # Keys the Settings modal may persist to config.json, with their value kind.
 SETTINGS_KEYS: dict[str, str] = {
     "persona_prompt": "str",
@@ -93,375 +188,11 @@ SETTINGS_KEYS: dict[str, str] = {
 CHOICE_VALUES: dict[str, tuple[str, ...]] = {
     "ui_theme": UI_THEMES,
 }
-# Client-side presentation pacing (OBS-ERG-003): the socket is never throttled, only the
-# drain of the in-memory buffer into the transcript.
-PACE_TOKENS_PER_SEC = 67.0  # ~65-70 t/s (~270 chars/s): ~1.07 token (~4-5 chars) credit per 16 ms tick
-PACE_INTERVAL_MS = 16
-CHARS_PER_TOKEN = 4
-MAX_WORD_CHARS = 24  # unbroken run (URL, path, base64) released at once so the pacer never stalls
-GROUNDING_HEADER_NAME = "X-Strand-Grounding"
-MUTATIONS_HEADER_NAME = "X-Strand-Mutations"
 RESTORE_PATH = "/v1/backups/restore"
 RESTORE_TIMEOUT = 10.0
-MUTATION_OPS = ("created", "modified", "patched", "moved", "removed")
-MAX_MUTATION_RECORDS = 20
 GROUNDING_STRIKE_MS = 150  # transient submit-to-first-chunk flash (3-beat conduit, beat 1)
 DISTILL_HOLD_MS = 1800  # Model B weave window shown after a stream completes (beat 3)
 GROUNDING_HOLD_S = 0.15  # grounded turns: the pulse is perceptible before the first token
-GROUNDING_RE = re.compile(r"(\w+)=(\d+)")
-TABLE_LINE_RE = re.compile(r"^[ \t]*\|.*\|[ \t]*$")
-KV_LINE_RE = re.compile(r"^[ \t]*[A-Za-z_][\w.-]*[ \t]*(?::|=)[ \t]+\S")
-PARAGRAPH_SPLIT_RE = re.compile(r"\n[ \t]*\n")
-PIVOT_RE = re.compile(r"\?[\s*_`~\"')\]]*$")  # a trailing question mark (past closing markup)
-COMMAND_RE = re.compile(r"^/([A-Za-z]+)(?:[ \t]+(.*))?$", re.DOTALL)
-FENCE_RE = re.compile(r"^[ \t]{0,3}```[ \t]*([\w+.#-]*)[ \t]*$")
-# Markdown images (`![alt](url)`, `![alt][ref]`, `![alt]`): Qt Quick fetches these over the network.
-IMAGE_RE = re.compile(r"!\[([^\]]*)\](?:\((?:[^()]|\([^()]*\))*\)|\[[^\]]*\])?")
-HELP_TEXT = (
-    "Commands: /new (fresh session), /private on|off (send X-Strand-Allow-Private), "
-    "/model <name> (switch model), /help. Ctrl+L new session, Ctrl+D diagnostics, Esc stop/clear."
-)
-
-
-def parse_model_names(payload: Any, ollama: bool = False) -> list[str]:
-    """Chat-capable model ids from an OpenAI `/models` or Ollama `/api/tags` body."""
-    if ollama:
-        items, keys = payload.get("models", []), ("name", "model")
-    else:
-        items, keys = payload.get("data", []), ("id", "name")
-    names: list[str] = []
-    for item in items:
-        name = next((str(item[k]).strip() for k in keys if item.get(k)), "")
-        if name and not NON_CHAT_MODEL_RE.search(name) and name not in names:
-            names.append(name)
-    return names
-
-
-# Lightweight upstream models are recognised by pattern, never by a pinned version string.
-LIGHTWEIGHT_KEYWORDS = ("lite", "flash", "mini", "haiku", "nano", "small")
-_HEAVY_MODEL_WORDS = frozenset({"o1", "o3", "r1", "opus", "reasoning"})
-_LOCAL_LIGHT_WORDS = frozenset({"3b", "7b", "14b", "small", "mini"})
-
-
-def _model_words(model_id: str) -> set[str]:
-    return set(re.split(r"[^a-z0-9]+", model_id.lower()))
-
-
-def _model_sort_key(model_id: str, default_model: str) -> tuple:
-    """Sort key: pinned default, then `lite`, then other lightweight, standard, heavy/reasoning.
-
-    Keywords are matched as whole tokens (so `gemini` is not `mini`); within a tier ids sort
-    reverse-alphabetically, so newer versions come first.
-    """
-    words = _model_words(model_id)
-    if model_id == default_model:
-        tier = 0
-    elif words & _HEAVY_MODEL_WORDS:
-        tier = 4
-    elif "lite" in words:
-        tier = 1
-    elif words & set(LIGHTWEIGHT_KEYWORDS):
-        tier = 2
-    else:
-        tier = 3
-    return (tier, tuple(-ord(c) for c in model_id) + (0,))
-
-
-def pick_lightweight_model(models: list[str]) -> str:
-    """First lightweight model in `models`, preferring `lite`, then `flash`; empty if none match."""
-    for preferred in ("lite", "flash"):
-        for model in models:
-            if preferred in _model_words(model):
-                return model
-    for model in models:
-        if _model_words(model) & set(LIGHTWEIGHT_KEYWORDS):
-            return model
-    return ""
-
-
-def _extractor_sort_key(model_id: str) -> tuple:
-    """Small local models (3b/7b/14b/small/mini) first, then alphabetical."""
-    return (0 if _model_words(model_id) & _LOCAL_LIGHT_WORDS else 1, model_id)
-
-
-def operator_name(env: Mapping[str, str] | None = None) -> str:
-    """Operator display name: explicit env override, else the capitalised login name, else `Operator`."""
-    env = os.environ if env is None else env
-    name = (env.get("STRAND_UI_OPERATOR") or "").strip()
-    if not name:
-        try:
-            name = getpass.getuser().strip()
-        except Exception:
-            name = ""
-        if name.lower() in ("root", ""):
-            name = ""
-        name = name[:1].upper() + name[1:]
-    return name or "Operator"
-
-
-def _tilde(path: str) -> str:
-    """Collapse the home directory prefix to `~` and drop a trailing slash."""
-    home = str(Path.home())
-    path = path.rstrip("/") or "/"
-    if path == home:
-        return "~"
-    return "~" + path[len(home):] if path.startswith(home + "/") else path
-
-
-DROPIN_MARKER = "# Managed by Strand setup"
-
-
-def _write_systemd_dropin(roots: list[str]) -> Path:
-    """Write `strand.service.d/override.conf` adding the workspace roots to `ReadWritePaths=`.
-
-    The list directive appends to the packaged unit's paths. The `-` prefix keeps the service
-    starting if a root is missing. A pre-existing override that Strand did not write is kept as
-    `override.conf.strand-bak`.
-    """
-    path = Path.home() / ".config" / "systemd" / "user" / "strand.service.d" / "override.conf"
-    entries = []
-    for root in roots:
-        token = "-" + str(Path(root).expanduser()).replace("%", "%%")
-        entries.append(f'"{token}"' if " " in token else token)
-    text = f"{DROPIN_MARKER}\n[Service]\nReadWritePaths={' '.join(entries)}\n"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if path.exists() and DROPIN_MARKER not in path.read_text(encoding="utf-8", errors="replace"):
-        os.replace(path, path.with_name(path.name + ".strand-bak"))
-    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".override-", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(text)
-        os.chmod(tmp, 0o644)
-        os.replace(tmp, path)
-    except BaseException:
-        Path(tmp).unlink(missing_ok=True)
-        raise
-    return path
-
-
-def parse_command(text: str) -> tuple[str, str] | None:
-    """Split a client-side slash command into `(name, argument)`, or None for normal prompts.
-
-    Only a single leading `/word` counts, so paths such as `/etc/hosts` are sent upstream.
-    """
-    match = COMMAND_RE.match(text.strip())
-    if not match:
-        return None
-    return match.group(1).lower(), (match.group(2) or "").strip()
-
-
-def neutralize_images(text: str) -> str:
-    """Replace Markdown image syntax with inert text so Qt Quick never fetches a remote URL.
-
-    `![alt](url)` becomes `[image: alt]` (`[image]` without alt text). The URL is dropped.
-    Regular links (`[label](url)`) are untouched.
-    """
-
-    def repl(match: re.Match[str]) -> str:
-        alt = " ".join(match.group(1).split())
-        return f"[image: {alt}]" if alt else "[image]"
-
-    return IMAGE_RE.sub(repl, text)
-
-
-def split_markdown(text: str) -> list[dict[str, Any]]:
-    """Split text into `{code, lang, text}` segments on ``` fences.
-
-    An unclosed fence (a stream still in progress) stays a code segment to the end.
-    """
-    segments: list[dict[str, Any]] = []
-    buf: list[str] = []
-    in_code = False
-    lang = ""
-
-    def flush() -> None:
-        body = "\n".join(buf)
-        if in_code or body.strip():
-            segments.append({"code": in_code, "lang": lang if in_code else "", "text": body})
-        buf.clear()
-
-    for line in text.split("\n"):
-        fence = FENCE_RE.match(line)
-        if fence and not in_code:
-            flush()
-            in_code, lang = True, fence.group(1)
-        elif fence and in_code and not fence.group(1):
-            flush()
-            in_code, lang = False, ""
-        else:
-            buf.append(line)
-    flush()
-    for segment in segments:
-        if not segment["code"]:
-            segment["text"] = neutralize_images(segment["text"])
-    return segments
-
-
-def is_diff_block(lang: str, text: str) -> bool:
-    """True for a fenced block tagged diff/patch or whose body is a unified diff."""
-    if lang.strip().lower() in ("diff", "patch"):
-        return True
-    return text.startswith("diff --git") or (
-        re.search(r"^--- .+\n\+\+\+ .+\n@@ ", text, re.M) is not None
-    )
-
-
-def split_blocks(text: str) -> list[dict[str, Any]]:
-    """Presentation blocks `{type, kind, code, lang, text, is_pivot}` for an assistant reply.
-
-    `prose` renders in a conversational bubble; `code` (fences), `table` (markdown pipe tables)
-    and `data` (multi-line structured data) break out onto the canvas. `is_pivot` marks a prose
-    paragraph ending in a question mark (the volley handing the turn back); QML gives it a wider gap.
-    """
-    blocks: list[dict[str, Any]] = []
-
-    def add(kind: str, body: str, lang: str = "") -> None:
-        pivot = kind == "prose" and PIVOT_RE.search(body.rstrip()) is not None
-        if kind == "prose":
-            btype = "prose"
-        elif kind == "code" and is_diff_block(lang, body):
-            btype = "diff"
-        else:
-            btype = "code"
-        blocks.append(
-            {
-                "type": btype,
-                "kind": kind,
-                "code": kind in ("code", "data"),
-                "lang": lang,
-                "text": body,
-                "is_pivot": pivot,
-            }
-        )
-
-    for segment in split_markdown(text):
-        if segment["code"]:
-            add("code", segment["text"], segment["lang"])
-            continue
-        lines = segment["text"].split("\n")
-        prose: list[str] = []
-
-        def flush_prose() -> None:
-            body = "\n".join(prose)
-            # Blank-line separated paragraphs are individual conversational bubbles.
-            for paragraph in PARAGRAPH_SPLIT_RE.split(body):
-                if paragraph.strip():
-                    add("prose", paragraph.strip("\n"))
-            prose.clear()
-
-        i = 0
-        while i < len(lines):
-            line = lines[i]
-            run, kind, minimum = i, "", 0
-            if TABLE_LINE_RE.match(line):
-                while run < len(lines) and TABLE_LINE_RE.match(lines[run]):
-                    run += 1
-                kind, minimum = "table", 2
-            elif KV_LINE_RE.match(line):
-                while run < len(lines) and KV_LINE_RE.match(lines[run]):
-                    run += 1
-                kind, minimum = "data", 3
-            elif line.strip() in ("{", "["):
-                while run < len(lines) and lines[run].strip():
-                    run += 1
-                kind, minimum = "data", 3
-            if kind and run - i >= minimum:
-                flush_prose()
-                add(kind, "\n".join(lines[i:run]), kind)
-                i = run
-            else:
-                prose.append(line)
-                i += 1
-        flush_prose()
-    return blocks
-
-
-def parse_mutations(value: str | None) -> list[dict[str, str]]:
-    """Parse the proxy's `X-Strand-Mutations` JSON header into `{path, op, backup_id}` records."""
-    if not value:
-        return []
-    try:
-        raw = json.loads(value)
-    except ValueError:
-        return []
-    records: list[dict[str, str]] = []
-    for item in raw if isinstance(raw, list) else []:
-        if not isinstance(item, dict):
-            continue
-        path, op, backup_id = item.get("path"), item.get("op"), item.get("backup_id")
-        if isinstance(path, str) and isinstance(backup_id, str) and backup_id and op in MUTATION_OPS:
-            records.append({"path": path, "op": op, "backup_id": backup_id})
-        if len(records) >= MAX_MUTATION_RECORDS:
-            break
-    return records
-
-
-def parse_grounding(value: str | None) -> dict[str, int]:
-    """Parse the proxy's `entities=2 edges=1 ...` grounding header into counts."""
-    return {key: int(num) for key, num in GROUNDING_RE.findall(value or "")}
-
-
-def grounding_summary(counts: Mapping[str, int]) -> str:
-    """`2 entities • 1 edges` style summary of the non-zero counts."""
-    return " \u2022 ".join(f"{n} {key}" for key, n in counts.items() if n)
-
-
-def resolve_model(
-    config: Config, env: Mapping[str, str] | None = None, explicit: str | None = None
-) -> str:
-    """Pick the chat model: explicit > $STRAND_UI_MODEL > config `model_default` > fallback."""
-    env = os.environ if env is None else env
-    for candidate in (explicit, env.get("STRAND_UI_MODEL"), config.model_default):
-        if candidate and candidate.strip():
-            return candidate.strip()
-    return DEFAULT_MODEL
-
-
-def resolve_endpoint(config: Config, env: Mapping[str, str] | None = None) -> tuple[str | None, str]:
-    """Return `(uds_path, base_url)`. `uds_path` is None when the TCP fallback applies.
-
-    The socket is used only when the daemon's socket path exists and is a socket.
-    """
-    path = config.effective_socket_path(env)
-    if path:
-        try:
-            if stat.S_ISSOCK(os.stat(path).st_mode):
-                return path, UDS_BASE_URL
-        except OSError:
-            pass
-    return None, f"http://{config.host}:{config.port}"
-
-
-def status_label(uds_path: str | None, base_url: str) -> str:
-    return f"Connected: {os.path.basename(uds_path)}" if uds_path else f"Connected: {base_url[7:]}"
-
-
-def parse_sse_line(line: str) -> tuple[str, str]:
-    """Classify one SSE line as ("token", text), ("done", ""), ("error", msg) or ("skip", "")."""
-    line = line.strip()
-    if not line.startswith("data:"):
-        return "skip", ""
-    payload = line[5:].strip()
-    if payload == "[DONE]":
-        return "done", ""
-    try:
-        data = json.loads(payload)
-    except ValueError:
-        return "skip", ""
-    if not isinstance(data, dict):
-        return "skip", ""
-    err = data.get("error")
-    if err:
-        msg = err.get("message") if isinstance(err, dict) else str(err)
-        return "error", str(msg or "upstream error")
-    choices = data.get("choices")
-    if isinstance(choices, list) and choices and isinstance(choices[0], dict):
-        delta = choices[0].get("delta") or {}
-        content = delta.get("content") if isinstance(delta, dict) else None
-        if isinstance(content, str) and content:
-            return "token", content
-    return "skip", ""
-
 
 STANCE_LIMIT = 10  # recent stance entries mirrored in the Settings modal
 

@@ -10,7 +10,9 @@
 - **TEST INTEGRITY:** Fix code, never relax tests. Keep runtime dependencies strictly to those declared in `pyproject.toml`: `aiosqlite`, `sqlite-vec`, `fastapi`, `uvicorn`, `httpx`, `fastembed`, and `PySide6` (GUI only). Add nothing else.
 
 ## 2. Architectural Boundaries
-- Strand is a headless system daemon running at `127.0.0.1:8088`.
+- Strand is a headless system daemon running at `127.0.0.1:8088`. This repo also ships the primary unified desktop/tray app `strand` (promoted from `strand-workbench`); the headless CLI is `strand-core`.
+- Core vs. Splice gate: triggers, sensors, actuators and persona orchestration stay in `strand-splice`. Only `src/strand/ui/` (specifically `splices_bridge.py` and `tray.py`) may import `strand_splice.core`, lazily and gracefully. `daemon.py`, `proxy.py`, `db.py`, `resolver.py` and `cli.py` NEVER import `strand_splice`.
+- `src/strand/ui/qml/main.qml` and `src/strand/ui/bridge.py` exceed 1,900 lines: put new UI code in `src/strand/ui/tray.py`, `src/strand/ui/splices_bridge.py` and `src/strand/ui/qml/SplicesTab.qml`.
 - It exposes a standard `/v1/chat/completions` proxy endpoint.
 - Database: Embedded SQLite in WAL mode with `sqlite-vec`.
 - Storage is Entity-Relationship Triples (entities, edges, episodes), not raw markdown files.

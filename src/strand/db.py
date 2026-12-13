@@ -316,6 +316,13 @@ class DatabaseManager:
 
         async with self.transaction() as conn:
             async with conn.execute(
+                "SELECT id, archetype, metadata FROM entities WHERE name = ?", (name,)
+            ) as cur:
+                stored = await cur.fetchone()
+            if stored is not None and is_private(stored[1], stored[2]):
+                # PRIV-001: a private entity is never merged into, re-flagged or re-summarized here.
+                return int(stored[0])
+            async with conn.execute(
                 """
                 INSERT INTO entities (name, archetype, summary, metadata, origin, confidence)
                 VALUES (?, ?, ?, COALESCE(?, '{}'), ?, ?)
@@ -511,13 +518,15 @@ class DatabaseManager:
         alias = alias.strip()
         async with self.transaction() as conn:
             async with conn.execute(
-                "SELECT name, summary, metadata, origin, confidence FROM entities WHERE id = ?",
+                "SELECT name, summary, metadata, origin, confidence, archetype FROM entities WHERE id = ?",
                 (entity_id,),
             ) as cur:
                 row = await cur.fetchone()
             if row is None:
                 raise KeyError(f"entity {entity_id} does not exist")
-            name, old_summary, raw, old_origin, old_conf = row
+            name, old_summary, raw, old_origin, old_conf, old_archetype = row
+            if is_private(old_archetype, raw):
+                return  # PRIV-001: never rewrite a private entity (metadata, summary or provenance)
             meta = load_metadata(raw)
             aliases = aliases_of(meta)
             seen = {a.casefold() for a in aliases} | {name.casefold()}
@@ -646,6 +655,7 @@ class DatabaseManager:
         target_name: str | int,
         relation: str,
         reason: str = "deprecated",
+        protect_user_explicit: bool = False,
     ) -> bool:
         """Sever the active (source, target, relation) edge without deleting it.
 
@@ -653,7 +663,8 @@ class DatabaseManager:
         resolve). The relation is compared casefolded with spaces as underscores. The row
         is kept (episodic history intact) with `weight = 0.0`, `confidence = 0.0`,
         `metadata.deprecated = True`, `metadata.deprecation_reason = reason` and a fresh
-        `updated_at`. Returns False when no matching, not-yet-deprecated edge exists.
+        `updated_at`. Returns False when no matching, not-yet-deprecated edge exists. With
+        `protect_user_explicit` a `user_explicit` edge is left untouched (PRIV-004).
         """
         source_id = await self._resolve_entity_id(source_name)
         target_id = await self._resolve_entity_id(target_name)
@@ -662,12 +673,14 @@ class DatabaseManager:
         wanted = _norm_relation(relation)
         async with self.transaction() as conn:
             async with conn.execute(
-                "SELECT id, relation, metadata FROM edges WHERE source_id = ? AND target_id = ?",
+                "SELECT id, relation, metadata, origin FROM edges WHERE source_id = ? AND target_id = ?",
                 (source_id, target_id),
             ) as cur:
                 rows = await cur.fetchall()
-            for edge_id, stored_relation, raw in rows:
+            for edge_id, stored_relation, raw, stored_origin in rows:
                 if _norm_relation(stored_relation) != wanted:
+                    continue
+                if protect_user_explicit and stored_origin == "user_explicit":
                     continue
                 meta = load_metadata(raw)
                 if meta.get("deprecated") is True:

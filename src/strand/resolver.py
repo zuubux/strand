@@ -1,24 +1,24 @@
-"""Context resolver: maps a prompt onto the entity graph and emits a compact, session-aware delta."""
+"""Context resolver: maps a prompt onto the entity graph and emits a compact, session-aware delta.
+
+Pure helpers live in `resolver_index`, `resolver_contradiction` and `resolver_format`. The clock
+(`datetime`, `_parse_time`, `effective_priority`, `_host_temporal_context`) stays here so the
+test fixture that freezes `strand.resolver.datetime` covers every time-sensitive path.
+"""
 
 import asyncio
 import math
 import re
-from collections.abc import Iterable
-from collections.abc import Callable
-from dataclasses import dataclass, field
+from collections.abc import Callable, Iterable
 from datetime import UTC, datetime
 from typing import Any
 
 from strand.common import (
-    BEDROCK_INVARIANT,
     DEFAULT_CONTINUITY_HORIZON_DAYS,
     DEFAULT_CONTINUITY_MAX_EPISODES,
     DECAY_PRIORITY_FLOOR,
     DERIVED_PERMANENT_HALF_LIFE_DAYS,
     MIN_EDGE_CONFIDENCE,
     PERSONALITY_ARCHETYPES,
-    aliases_of,
-    clean_text,
     is_derived_personality,
     is_private,
     load_metadata,
@@ -26,80 +26,57 @@ from strand.common import (
 from strand.db import PRIVATE_ENTITY_SQL, DatabaseManager
 from strand.embed import Embedder, EmbeddingUnavailable
 from strand.logging import get_logger
+# Re-exported names (moved helpers other modules and tests import from here).
+from strand.resolver_contradiction import (  # noqa: F401
+    _ATTRIBUTE_KEYWORDS,
+    Discrepancy,
+    _spec_classes,
+    detect_discrepancies,
+)
+from strand.resolver_format import (  # noqa: F401
+    _PERSONALITY_SECTIONS,
+    ESTABLISHED_CONFIDENCE,
+    _marker,
+)
+from strand.resolver_format import format_context_delta as _render_context_delta
+from strand.resolver_index import (  # noqa: F401
+    MIN_TOKEN_LENGTH,
+    MODEL_TOKEN_LENGTH,
+    Edge,
+    Entity,
+    _build_snapshot,
+    _clean,
+    _entity_from_row,
+    _first_match,
+    _fold,
+    _Indexed,
+    _index_row,
+    _is_usable_token,
+    _is_word_char,
+    _lexical_hits,
+    _Snapshot,
+)
 from strand.session import BEDROCK_ID, PERSONA_ANCHOR_ID, SessionDelta, SessionLedger
-from strand.stopwords import FUNCTION_WORDS, is_stop_word
+
+__all__ = [
+    "BEDROCK_ID",
+    "ContextResolver",
+    "Discrepancy",
+    "Edge",
+    "Entity",
+    "detect_discrepancies",
+    "effective_priority",
+    "format_context_delta",
+]
 
 MAX_HOPS_LIMIT = 2
-MIN_TOKEN_LENGTH = 3  # shortest whole-word token allowed in the token-overlap fallback
-MODEL_TOKEN_LENGTH = 2  # shorter limit for letter+digit model tokens ("k2", "q1") in that fallback
-_HEADER = "## Strand Memory"
-ESTABLISHED_CONFIDENCE = 0.8  # facts at or above this are presented as established
 MIN_EFFECTIVE_PRIORITY = DECAY_PRIORITY_FLOOR  # with decay enabled, candidates below this are pruned
 MAX_FREQUENCY_FACTOR = 1.5  # cap on the access-frequency boost
 FREQUENCY_STEP = 0.05  # boost per recorded access
 MAX_PERSONALITY_ENTITIES = 20  # cap on always-on personality nodes recalled per turn
-# Personality sections in presentation order, hierarchically above working memory.
-_PERSONALITY_SECTIONS = (
-    ("trait", "[Persona Stance]"),
-    ("directive", "[Operational Directives]"),
-    ("preference", "[Interaction Preferences]"),
-)
-_WORKING_MEMORY = "[Working Memory]"
-_CONTINUITY = "[Recent Continuity]"
 CONTINUITY_OVERFETCH = 20  # spare candidates so seen/private episodes cannot starve the result
 MAX_CONTINUITY_CHARS = 240  # cap on one episode narrative rendered into the prompt
-_REALITY_CHECK = "[Reality Check - Attribute Discrepancy]"
-_ATTRIBUTE_KEYWORDS = frozenset(
-    {"equipped", "runs", "model", "spec", "color", "type", "engine", "transmission", "os", "arch", "version"}
-)
-# COG-1 contradiction categories: (regex, canonical class of a match). Matches are case-insensitive
-# and token-bounded, so "v8" never fires inside "rev8" and "auto" only counts as a gearbox when
-# followed by transmission/gearbox (a bare "auto repair" is not a spec claim).
-_SPEC_CATEGORIES: tuple[tuple[re.Pattern[str], Callable[[re.Match[str]], str]], ...] = tuple(
-    (re.compile(pattern, re.IGNORECASE), label)
-    for pattern, label in (
-        (r"(?<!\w)(\d{1,2})[- ]speed(?!\w)", lambda m: m.group(1)),
-        (
-            r"(?<!\w)(?:manual|automatic|auto(?=[- ](?:transmission|gearbox|trans)\b))(?!\w)",
-            lambda m: "manual" if m.group(0).casefold() == "manual" else "automatic",
-        ),
-        (r"(?<!\w)(?:[vi]|inline[- ]?)(6|8|10|12)(?!\w)", lambda m: m.group(1)),
-        (r"(?<!\w)(intel|amd|arm)(?!\w)", lambda m: m.group(1).casefold()),
-        (r"(?<!\w)(fedora|ubuntu|debian)(?!\w)", lambda m: m.group(1).casefold()),
-        (
-            r"(?<!\w)(diesel|petrol|gasoline)(?!\w)",
-            lambda m: "diesel" if m.group(1).casefold() == "diesel" else "petrol",
-        ),
-    )
-)
 logger = get_logger("resolver")
-
-
-@dataclass(frozen=True, slots=True)
-class Entity:
-    id: int
-    name: str
-    archetype: str
-    summary: str
-    origin: str = "user_explicit"
-    confidence: float = 1.0
-    access_count: int = field(default=0, compare=False)
-    last_accessed_at: str | None = field(default=None, compare=False)
-    created_at: str | None = field(default=None, compare=False)
-
-
-@dataclass(frozen=True, slots=True)
-class Edge:
-    id: int
-    source_id: int
-    target_id: int
-    relation: str
-    origin: str = "user_explicit"
-    confidence: float = 1.0
-    weight: float = field(default=1.0, compare=False)
-    access_count: int = field(default=0, compare=False)
-    last_accessed_at: str | None = field(default=None, compare=False)
-    created_at: str | None = field(default=None, compare=False)
 
 
 def _parse_time(value: str | datetime | None) -> datetime | None:
@@ -150,23 +127,6 @@ def effective_priority(
     return base * decay_factor * frequency_factor
 
 
-def _entity_from_row(row, prefix: str = "") -> Entity:
-    """Build an Entity from a row; `prefix` selects the `source_`/`target_` columns of a subgraph row."""
-    def col(name: str):
-        return row[f"{prefix}{name}"]
-
-    return Entity(
-        col("id"),
-        col("name"),
-        col("archetype"),
-        col("summary") or "",
-        col("origin"),
-        col("confidence"),
-        col("access_count"),
-        col("last_accessed_at"),
-        col("created_at"),
-    )
-
 
 _ARCHETYPE_WORDS = frozenset({"car", "cars", "vehicle", "vehicles"})
 _SELF_HISTORY_WORDS = frozenset({"my", "mine", "history", "past", "owned", "own", "previous", "previously"})
@@ -179,38 +139,6 @@ def _is_collection_query(haystack: str) -> bool:
     return bool(words & _ARCHETYPE_WORDS) and bool(words & _SELF_HISTORY_WORDS)
 
 
-def _is_word_char(char: str) -> bool:
-    return char.isalnum() or char == "_"
-
-
-def _first_match(haystack: str, term: str) -> int:
-    """Index of the first whole-word occurrence of `term` in `haystack`, else -1.
-
-    Both arguments must already be casefolded. A word boundary is only enforced on
-    a side where the term itself starts/ends with a word character, so names like
-    "C++" still match before punctuation.
-    """
-    start = 0
-    while (i := haystack.find(term, start)) != -1:
-        end = i + len(term)
-        before_ok = i == 0 or not _is_word_char(term[0]) or not _is_word_char(haystack[i - 1])
-        after_ok = end == len(haystack) or not _is_word_char(term[-1]) or not _is_word_char(haystack[end])
-        if before_ok and after_ok:
-            return i
-        start = i + 1
-    return -1
-
-
-def _fold(text: str) -> str:
-    """Casefold and collapse every whitespace run (NBSP, tabs, newlines) to one space (OBS-RES-001)."""
-    return " ".join(text.casefold().split())
-
-
-def _aliases(raw_metadata: str | None) -> list[str]:
-    """Aliases live in entity metadata as {"aliases": [...]}; tolerate anything else."""
-    return aliases_of(raw_metadata)
-
-
 def _is_active_edge(row: dict) -> bool:
     """Deprecated/severed edges (weight <= 0, confidence < 0.2, metadata.deprecated) are never recalled."""
     if row["weight"] <= 0.0 or row["confidence"] < MIN_EDGE_CONFIDENCE:
@@ -218,71 +146,6 @@ def _is_active_edge(row: dict) -> bool:
     meta = row.get("metadata")
     return not (isinstance(meta, dict) and meta.get("deprecated") is True)
 
-
-def _clean(text: object) -> str:
-    """Collapse all whitespace so every fact stays on a single line."""
-    return clean_text(text)
-
-
-def _marker(confidence: float) -> str:
-    """Provisional-fact indicator for the downstream LLM; empty for established facts."""
-    if confidence >= ESTABLISHED_CONFIDENCE:
-        return ""
-    return f" [inferred, confidence: {confidence:.2f}]"
-
-
-@dataclass(frozen=True, slots=True)
-class Discrepancy:
-    """A query token that contradicts a stored attribute edge of a matched entity."""
-
-    entity: str
-    relation: str
-    target: str
-    token: str
-
-
-def _spec_classes(text: str) -> list[tuple[int, str, str]]:
-    """Per category index: (category, class label, matched text) for the first match of each class."""
-    found: list[tuple[int, str, str]] = []
-    for index, (pattern, label) in enumerate(_SPEC_CATEGORIES):
-        seen: set[str] = set()
-        for m in pattern.finditer(text):
-            klass = label(m)
-            if klass not in seen:
-                seen.add(klass)
-                found.append((index, klass, m.group(0)))
-    return found
-
-
-def _is_attribute_relation(relation: str) -> bool:
-    rel = relation.casefold()
-    return rel.startswith("has_") or bool(_ATTRIBUTE_KEYWORDS & set(re.split(r"[^a-z0-9]+", rel)))
-
-
-def detect_discrepancies(entities: Iterable[Entity], edges: Iterable[Edge], query: str) -> list[Discrepancy]:
-    """COG-1: attribute edges whose target (name + summary) contradicts a spec claimed in `query`.
-
-    A category conflicts only when the stored fact and the query both state a value in it and
-    share none ("manual transmission fluid" vs a stored 6-speed Manual is consistent).
-    """
-    by_id = {e.id: e for e in entities if e.archetype not in PERSONALITY_ARCHETYPES}
-    claimed = _spec_classes(query)
-    if not claimed:
-        return []
-    found: list[Discrepancy] = []
-    for edge in edges:
-        source, target = by_id.get(edge.source_id), by_id.get(edge.target_id)
-        if source is None or target is None or not _is_attribute_relation(edge.relation):
-            continue
-        stored = _spec_classes(f"{target.name} {target.summary}")
-        for index in dict.fromkeys(i for i, _, _ in stored):
-            held = {k for i, k, _ in stored if i == index}
-            asked = [(k, text) for i, k, text in claimed if i == index]
-            if asked and not held & {k for k, _ in asked}:
-                item = Discrepancy(_clean(source.name), _clean(edge.relation), _clean(target.name), _clean(asked[0][1]))
-                if item not in found:
-                    found.append(item)
-    return found
 
 
 def _host_temporal_context() -> str:
@@ -299,160 +162,13 @@ def format_context_delta(
     discrepancies: Iterable[Discrepancy] = (),
     continuity: Iterable[tuple[str, str]] = (),
 ) -> str:
-    """Render a session delta.
-
-    Personality nodes (trait/directive/preference) are grouped under `[Persona Stance]`,
-    `[Operational Directives]` and `[Interaction Preferences]`, above the factual graph. When
-    any personality section is present the factual part is labelled `[Working Memory]`; with
-    none, the output is the plain `Entities:`/`Relations:` block. Empty sections are omitted.
-    """
-    entities = list(entities)
-    names = {e.id: _clean(e.name) for e in entities}
-    new_entities = set(delta.entity_ids)
-    new_edges = set(delta.edge_ids)
-    personality_ids = {e.id for e in entities if e.archetype in PERSONALITY_ARCHETYPES}
-
-    def describe(entity: Entity, with_archetype: bool) -> str:
-        line = f"- {names[entity.id]}"
-        if with_archetype:
-            line += f" ({_clean(entity.archetype)})"
-        summary = _clean(entity.summary)
-        line = f"{line}: {summary}" if summary else line
-        return line + _marker(entity.confidence)
-
-    entity_lines = [
-        describe(e, True) for e in entities if e.id in new_entities and e.id not in personality_ids
-    ]
-    edge_lines = [
-        f"- {names[edge.source_id]} -{_clean(edge.relation)}-> {names[edge.target_id]}"
-        f"{_marker(edge.confidence)}"
-        for edge in edges
-        if edge.id in new_edges
-        and edge.source_id not in personality_ids
-        and edge.target_id not in personality_ids
-    ]
-
-    sections: list[str] = []
-    anchor = _clean(persona_prompt) if PERSONA_ANCHOR_ID in new_entities else ""
-    for archetype, title in _PERSONALITY_SECTIONS:
-        body = [describe(e, False) for e in entities if e.id in new_entities and e.archetype == archetype]
-        if archetype == "trait" and anchor:
-            body.insert(0, anchor)
-        if body:
-            sections += [title, *body]
-
-    lines = [_HEADER]
-    if BEDROCK_ID in new_entities:
-        lines.append(BEDROCK_INVARIANT)
-    alerts = list(discrepancies)
-    if alerts:
-        lines.append(_REALITY_CHECK)
-        for d in alerts:
-            lines += [
-                f"- Discrepancy on {d.entity}:",
-                f"  * Stored fact: [{d.relation}] -> {d.target}",
-                f"  * Query phrasing: mentions '{d.token}'",
-            ]
-        lines.append("- Clarify or challenge this discrepancy rather than assuming the contradictory spec.")
-    lines += sections
-    recent = [f"- {day}: {text}" for day, text in continuity]
-    if recent:
-        lines += [_CONTINUITY, *recent]
-    if (sections or recent) and (entity_lines or edge_lines):
-        lines.append(_WORKING_MEMORY)
-    if entity_lines:
-        lines += ["Entities:", *entity_lines]
-    if edge_lines:
-        lines += ["Relations:", *edge_lines]
-    if BEDROCK_ID in new_entities:  # Turn 1 only, so Turn 2+ deltas stay empty (0-token tax)
-        lines.append(_host_temporal_context())
-    return "\n".join(lines)
+    """Render a session delta (see `resolver_format`), stamping the host clock on Turn 1."""
+    return _render_context_delta(
+        entities, edges, delta, persona_prompt, discrepancies, continuity, _host_temporal_context
+    )
 
 
 _format_delta = format_context_delta
-
-
-@dataclass(frozen=True, slots=True)
-class _Indexed:
-    """One entity row with its match terms precomputed (PERF-RES-001)."""
-
-    row: Any
-    entity: Entity
-    terms: tuple[str, ...]  # casefolded name + aliases for the exact tier
-    tokens: tuple[str, ...]  # usable whole-word tokens for the fallback tier
-
-
-@dataclass(frozen=True, slots=True)
-class _Snapshot:
-    """Immutable entity/alias index valid for one (write_version, data_version) key."""
-
-    key: tuple[int, int] | None
-    entries: tuple[_Indexed, ...]
-    private_ids: frozenset[int]
-    public: tuple[_Indexed, ...]
-
-
-def _is_usable_token(token: str) -> bool:
-    """Token-overlap eligibility: 3+ chars, or a 2-char letter+digit model token like "k2"."""
-    if len(token) < MODEL_TOKEN_LENGTH or is_stop_word(token) or token in FUNCTION_WORDS:
-        return False
-    if len(token) >= MIN_TOKEN_LENGTH:
-        return True
-    return any(c.isalpha() for c in token) and any(c.isdigit() for c in token)
-
-
-def _index_row(row) -> _Indexed:
-    names = (row["name"], *_aliases(row["metadata"]))
-    terms = tuple(
-        _fold(t)
-        for t in names
-        if not (row["archetype"] == "concept" and len(t.split()) == 1 and is_stop_word(t))
-        and t.strip()
-    )
-    tokens: list[str] = []
-    for term in names:
-        for w in term.split():
-            token = w.casefold().strip(" \t\n.,;:!?\"'()[]{}")
-            if _is_usable_token(token):
-                tokens.append(token)
-    return _Indexed(row, _entity_from_row(row), terms, tuple(dict.fromkeys(tokens)))
-
-
-def _build_snapshot(key, rows, private_ids: frozenset[int]) -> _Snapshot:
-    entries = tuple(_index_row(r) for r in rows)
-    public = tuple(e for e in entries if e.entity.id not in private_ids)
-    return _Snapshot(key, entries, private_ids, public)
-
-
-def _lexical_hits(
-    haystack: str, entries: Iterable[_Indexed]
-) -> tuple[list[tuple[int, int, Entity]], list[tuple[int, int, Entity]], set[int]]:
-    """Exact (name/alias) and token-overlap hits as (first position, id, entity), plus the ids with a
-    strong match: an exact multi-word phrase or 2+ distinct matched terms/tokens (OBS-RES-001:
-    "Keychron K2 Pro" is far more specific than a lone "Pro")."""
-    hits: list[tuple[int, int, Entity]] = []
-    token_hits: list[tuple[int, int, Entity]] = []
-    phrase_ids: set[int] = set()
-    for item in entries:
-        found = [(p, t) for t in item.terms if (p := _first_match(haystack, t)) >= 0]
-        if found:
-            hits.append((min(p for p, _ in found), item.entity.id, item.entity))
-            if len(found) >= 2 or any(" " in t for _, t in found):
-                phrase_ids.add(item.entity.id)
-    exact_ids = {h[1] for h in hits}
-    for item in entries:
-        if item.entity.id in exact_ids:
-            continue
-        positions = [
-            m.start()
-            for token in item.tokens
-            if (m := re.search(rf"\b{re.escape(token)}\b", haystack)) is not None
-        ]
-        if positions:
-            token_hits.append((min(positions), item.entity.id, item.entity))
-            if len(positions) >= 2:
-                phrase_ids.add(item.entity.id)
-    return hits, token_hits, phrase_ids
 
 
 class ContextResolver:
@@ -820,7 +536,19 @@ class ContextResolver:
             entities, edges, delta, persona_prompt, discrepancies, continuity
         )
         if not delta.is_empty:  # ERG-CTX-005: keep it replayable if the client drops our prompt
-            self.ledger.remember_context(session_id, text, delta.entity_ids, delta.edge_ids)
+            hidden = await self._private_ids() if allow_private else set()
+            by_id = {e.id: e for e in edges}
+            private = bool(hidden) and (
+                any(i in hidden for i in delta.entity_ids)
+                or any(
+                    by_id[i].source_id in hidden or by_id[i].target_id in hidden
+                    for i in delta.edge_ids
+                    if i in by_id
+                )
+            )
+            self.ledger.remember_context(
+                session_id, text, delta.entity_ids, delta.edge_ids, private=private
+            )
         return text
 
     async def list_entities(

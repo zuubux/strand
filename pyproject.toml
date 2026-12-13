@@ -42,7 +42,9 @@ Repository = "https://github.com/zuubux/strand"
 Issues = "https://github.com/zuubux/strand/issues"
 
 [project.scripts]
+strand = "strand.ui.app:main"
 strand-core = "strand.cli:main"
+# Hidden transitional alias for the pre-unification launcher name.
 strand-workbench = "strand.ui.app:main"
 
 [tool.setuptools.packages.find]
