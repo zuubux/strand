@@ -619,3 +619,63 @@ def test_extractor_prompt_requests_short_interaction_names():
     from strand.prompts import EXTRACTOR_SYSTEM_PROMPT
 
     assert EXTRACTOR_SYSTEM_PROMPT.count("2-4 word Title Case") >= 2
+
+
+def test_compaction_payload_disables_thinking_and_sets_keep_alive(tmp_path):
+    seen = {}
+
+    def handler(request):
+        seen["body"] = json.loads(request.content)
+        return reply(json.dumps({"entity_summaries": [], "session_summary": ""}))
+
+    async def scenario():
+        async with DatabaseManager(tmp_path / "p.db") as db:
+            await seed(db)
+            await compactor_for(db, handler).compact_session("homelab")
+
+    run(scenario())
+    body = seen["body"]
+    assert body["think"] is False
+    assert body["reasoning_effort"] == "none"
+    assert body["response_format"] == {"type": "json_object"}
+    assert body["keep_alive"] == "2m"
+
+
+def test_compaction_keep_alive_is_configurable(tmp_path):
+    seen = {}
+
+    def handler(request):
+        seen["body"] = json.loads(request.content)
+        return reply("{}")
+
+    async def scenario():
+        async with DatabaseManager(tmp_path / "k.db") as db:
+            await seed(db)
+            client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+            await SessionCompactor(db, "http://slm.test/v1", "tiny", client=client, keep_alive="30s").compact_session("homelab")
+
+    run(scenario())
+    assert seen["body"]["keep_alive"] == "30s"
+
+
+def test_think_prefixed_json_parses_cleanly():
+    payload = json.dumps({"entity_summaries": [{"name": "NAS", "summary": "Storage."}], "session_summary": "Done."})
+    raw = f'<think>\nconsider {{"name": "x"}} and more\n</think>\n{payload}'
+    parsed = parse_compaction_output(raw)
+    assert parsed["entity_summaries"] == [{"name": "NAS", "summary": "Storage."}]
+    assert parsed["session_summary"] == "Done."
+    assert parse_compaction(raw)["session_summary"] == "Done."
+    assert parse_compaction_output("<think>never closed {\"a\": 1}")["entity_summaries"] == []
+
+
+def test_think_prefixed_slm_reply_compacts_session(tmp_path):
+    payload = json.dumps({"entity_summaries": [{"name": "NAS", "summary": "Primary storage."}], "session_summary": "s"})
+
+    async def scenario():
+        async with DatabaseManager(tmp_path / "t.db") as db:
+            await seed(db)
+            result = await compactor_for(db, lambda r: reply(f"<think>hmm {{ }}</think>{payload}")).compact_session("homelab")
+            return result, await summary(db, "NAS")
+
+    result, nas = run(scenario())
+    assert not result["skipped"] and nas == "Primary storage."

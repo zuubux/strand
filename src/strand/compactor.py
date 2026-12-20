@@ -18,6 +18,7 @@ from .common import (
     extract_json,
     is_private,
     safe_exc,
+    strip_think,
 )
 from .db import DatabaseManager
 from .extractors import DEFAULT_EXTRACTOR_URL
@@ -33,6 +34,7 @@ SLM_CONFIDENCE = MODEL_CONFIDENCE
 HEURISTIC_CONFIDENCE = 0.5
 _TIMEOUT = httpx.Timeout(60.0, connect=5.0)
 _MAX_INPUT_CHARS = 12000
+DEFAULT_KEEP_ALIVE = "2m"
 _SENTENCE_RE = re.compile(r"(?<=[.!?])\s+|\n+")
 
 SYSTEM_PROMPT = (
@@ -67,7 +69,7 @@ def _text(value: Any) -> str:
 
 def parse_compaction(content: str) -> dict[str, Any] | None:
     """Parse SLM output; returns None when no JSON object can be recovered."""
-    data = extract_json(content)
+    data = extract_json(strip_think(content))
     if data is None:
         return None
     summaries = []
@@ -87,7 +89,8 @@ def parse_compaction_output(raw_text: str) -> dict[str, Any]:
     Missing or malformed keys fall back to empty lists/strings. Traits with an archetype outside
     `PERSONALITY_ARCHETYPES` or a relation outside `TRAIT_RELATIONS` are dropped. Inferred traits and
     the operator focus summary (`operator_profile["origin"]`/`["confidence"]`) are always tagged
-    `model_inferred` at 0.60, regardless of anything the model claimed.
+    `model_inferred` at 0.60, regardless of anything the model claimed. Residual reasoning blocks
+    (`<think>...</think>`) are stripped before the JSON is extracted.
     """
     empty_profile = {"focus_summary": "", "inferred_traits": [], "origin": COMPACTION_ORIGIN, "confidence": SLM_CONFIDENCE}
     result: dict[str, Any] = {
@@ -97,7 +100,7 @@ def parse_compaction_output(raw_text: str) -> dict[str, Any]:
         "operator_profile": empty_profile,
     }
     try:
-        data = extract_json(raw_text if isinstance(raw_text, str) else "")
+        data = extract_json(strip_think(raw_text) if isinstance(raw_text, str) else "")
     except Exception:
         data = None
     if data is None:
@@ -141,6 +144,7 @@ class SessionCompactor:
         threshold_hours: float = DEFAULT_THRESHOLD_HOURS,
         api_key: str = "ollama",
         client: httpx.AsyncClient | None = None,
+        keep_alive: str = DEFAULT_KEEP_ALIVE,
     ) -> None:
         self.db = db
         self.url = (extractor_url or DEFAULT_EXTRACTOR_URL).rstrip("/") + "/chat/completions"
@@ -148,6 +152,7 @@ class SessionCompactor:
         self.threshold_hours = threshold_hours
         self.api_key = api_key
         self._client = client
+        self.keep_alive = keep_alive
 
     async def _entities(self, ids: set[int]) -> list[dict[str, Any]]:
         if not ids:
@@ -171,6 +176,12 @@ class SessionCompactor:
             "model": self.model,
             "temperature": 0,
             "stream": False,
+            # Suppress <think> tokens so the 4096-token window holds the JSON, not reasoning.
+            "think": False,
+            "reasoning_effort": "none",
+            "response_format": {"type": "json_object"},
+            # Background sweeps release VRAM promptly instead of inheriting OLLAMA_KEEP_ALIVE=-1.
+            **({"keep_alive": self.keep_alive} if self.keep_alive else {}),
             "messages": [
                 {"role": "system", "content": SYSTEM_PROMPT},
                 {
@@ -192,7 +203,7 @@ class SessionCompactor:
         except Exception as exc:
             logger.warning("compaction SLM unavailable: %s", safe_exc(exc))
             return None
-        text = content if isinstance(content, str) else ""
+        text = strip_think(content) if isinstance(content, str) else ""
         if extract_json(text) is None:
             logger.warning("compaction SLM returned unparseable output")
             return None
