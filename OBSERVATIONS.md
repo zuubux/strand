@@ -11,7 +11,6 @@ Lifecycle layout: the **Open Index** lists every non-resolved item; **Section 1*
 | `OBS-UI-019` | Tiered Session History & Graph-Distilled Continuity Recall | Open (design planned) | `ui/bridge.py`, `main.qml`, `proxy.py`, `db.py` |
 | `OBS-UI-020` | Slash-Command Autocomplete Popover (`/`) | Open (design planned) | `main.qml` (`inputDock`) |
 | `OBS-UI-021` | Stale-Session Cue & Discoverable "New Chat" Action | Open (idea) | `main.qml`, `ui/bridge.py` |
-| `OBS-CTX-022` | Confident Stale Incentives & Post-Correction Concession | Open (investigation) | `proxy.py`, `web_search` path |
 | `OBS-POL-005` | Dynamic Persona Refinement & Long-Term Compaction (Phase 2) | In progress (Phase 1 done) | `compactor.py`, `distill.py`, `proxy.py` |
 | `OBS-TEST-023` | Test-Harness Profiling: Fixed-Deadline QML Polls & Unowned Qt Teardown | In progress (Steps 1-4 and 6 applied; Finding 2 exit-timer message parked as Qt shutdown noise after bounded bisect; Finding 4 low priority) | `tests/test_ui.py`, `tests/test_tray.py`, `tests/conftest.py`, `ui/bridge.py` |
 
@@ -43,11 +42,6 @@ Lifecycle layout: the **Open Index** lists every non-resolved item; **Section 1*
 - **Refs:** Relates to `OBS-UI-019` (session history) and `OBS-UI-020` (`/new` discoverability)
 - **Symptom:** Restoring the last conversation after multi-day idle is convenient, but offers no staleness cue; starting a fresh thread currently requires knowing `/new` or `Ctrl+L`.
 - **Idea:** Keep last-session restore, add a subtle age/staleness indicator after idle thresholds, and add a restrained "New conversation" button in the chrome.
-
-### `OBS-CTX-022`: Confident Stale Incentives & Post-Correction Concession
-- **Status:** Open (investigation)
-- **Symptom:** Strand asserted a mid-2025 vehicle lease incentive as current, then immediately agreed once corrected.
-- **Investigation:** Verify whether `web_search` executed, inspect query/snippet freshness, and avoid treating immediate post-correction agreement as verified ground truth (especially for time-bound incentives/rules).
 
 ### `OBS-POL-005`: Dynamic Persona Refinement & Long-Term Compaction (Phase 2)
 - **Status:** In progress. Phase 1 complete (bedrock anchor, dynamic graph precedence, critique deprecation with permanence markers; see `OBS-POL-010`, `OBS-POL-011`, `OBS-POL-013`). Phase 2 open.
@@ -103,7 +97,7 @@ Lifecycle layout: the **Open Index** lists every non-resolved item; **Section 1*
 
 ## 2. Resolved Ledger
 
-Entries are compact: component, fix, tests. Grouped by area; all entries are **Resolved** (65 headings; `OBS-POL-004 & OBS-POL-006` is combined).
+Entries are compact: component, fix, tests. Grouped by area; all entries are **Resolved** (66 headings; `OBS-POL-004 & OBS-POL-006` is combined).
 
 ### 2.1 Security, Privacy & Logging
 
@@ -237,6 +231,11 @@ Entries are compact: component, fix, tests. Grouped by area; all entries are **R
 - **Tests:** `test_extractor_payload_sets_short_default_keep_alive`, `test_extractor_keep_alive_is_configurable`, `test_extractor_empty_keep_alive_is_omitted_for_non_ollama_endpoints` in `tests/test_extractors.py`
 
 ### 2.3 Persona, Prompts & Stance
+
+### `OBS-CTX-022`: Confident Stale Incentives & Post-Correction Concession
+- **Component:** `src/strand/prompts.py`, `src/strand/tools/search.py`, `src/strand/proxy.py`
+- **Fix:** low-token "cleaner play", no second critique/self-correction LLM loop. (1) `BEDROCK_INVARIANT` gained two concise sentences: time-bound facts (incentives, prices, laws, rules, versions) are current only when verified and dated, otherwise flagged as possibly outdated; a user's correction of a dated claim is not evidence and must be verified (or the confirmable part stated) before conceding. (2) `tools.search.freshness_diagnostics(result, current_year)` returns only non-secret flags (`ran`, `results`, `ok`, `dated`, `fresh`; years found in titles/snippets vs. the current year). `proxy.run_tool_loop` fills it when `web_search` executes, logs it at `DEBUG` and exposes it as the `X-Strand-Search` response header (`{"ran":false}` when the model did not search; omitted when `web_search_enabled` is off). Raw titles, URLs and snippets are never logged, put in the header, stored in `SessionLedger` or written to `memory.db`. No schema change.
+- **Tests:** `tests/test_search.py`
 
 ### `OBS-POL-010`: Conditional Bedrock (C3), `persona_prompt` Suppression (C1) & Prompt Centralization (R1, R2)
 - **Component:** `src/strand/prompts.py` (new), `src/strand/common.py`, `src/strand/resolver.py`

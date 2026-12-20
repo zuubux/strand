@@ -14,13 +14,6 @@ from strand.ui import tray as tray_mod  # noqa: E402
 from strand.ui.tray import InstanceServer, TrayController, send_command  # noqa: E402
 
 
-@pytest.fixture(scope="module")
-def qapp():
-    from PySide6.QtWidgets import QApplication
-
-    return QApplication.instance() or QApplication([])
-
-
 class FakeSignal:
     def __init__(self):
         self.slots = []
@@ -139,6 +132,30 @@ def _drain():
         QCoreApplication.processEvents()
 
 
+@pytest.fixture
+def owned():
+    """Fixture-owned Qt teardown (OBS-TEST-023): objects passed to `owned(obj)` are shut down,
+    hidden and `deleteLater()`d on pass or fail, so none survives its test."""
+    items = []
+
+    def track(obj):
+        items.append(obj)
+        return obj
+
+    yield track
+    for obj in reversed(items):
+        try:
+            if hasattr(obj, "shutdown"):
+                obj.shutdown()
+            if hasattr(obj, "hide"):
+                obj.hide()
+            obj.deleteLater()
+        except RuntimeError:  # C++ object already deleted
+            pass
+    items.clear()
+    _drain()
+
+
 def _wait(cond, timeout=5.0):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -237,14 +254,14 @@ def test_packaged_icon_exists():
     assert os.path.isfile(path) and path.endswith("packaging/icons/strand.svg")
 
 
-def test_close_guard_hides_only_with_tray(qapp):
+def test_close_guard_hides_only_with_tray(qapp, owned):
     from PySide6.QtGui import QCloseEvent
     from PySide6.QtQuick import QQuickWindow
 
-    win = QQuickWindow()
+    win = owned(QQuickWindow())
     win.show()
     ctl, *_ = make(True, win)
-    tray_mod.install_close_guard(win, ctl)
+    owned(tray_mod.install_close_guard(win, ctl))  # _CloseGuard (child of win)
     event = QCloseEvent()
     qapp.sendEvent(win, event)
     assert event.isAccepted() is False and not win.isVisible()
@@ -283,23 +300,25 @@ def test_single_instance_collision_wakes_primary(qapp):
     name = f"strand-test-si-{os.getpid()}"
     primary = app_mod.SingleInstance(name)
     woken = []
-    assert primary.acquire() is True
-    primary.on_activate = lambda: woken.append(1)
-    result = []
-    t = threading.Thread(target=lambda: result.append(app_mod.notify_existing_instance(name, 2000)))
-    t.start()
-    assert _wait(lambda: bool(woken))
-    t.join(5)
-    assert result == [True]
-    second = app_mod.SingleInstance(name)
-    result.clear()
-    t = threading.Thread(target=lambda: result.append(second.acquire()))
-    t.start()
-    assert _wait(lambda: not t.is_alive())
-    t.join(5)
-    assert result == [False]
-    primary.close()
-    _drain()
+    try:
+        assert primary.acquire() is True
+        primary.on_activate = lambda: woken.append(1)
+        result = []
+        t = threading.Thread(target=lambda: result.append(app_mod.notify_existing_instance(name, 2000)))
+        t.start()
+        assert _wait(lambda: bool(woken))
+        t.join(5)
+        assert result == [True]
+        second = app_mod.SingleInstance(name)
+        result.clear()
+        t = threading.Thread(target=lambda: result.append(second.acquire()))
+        t.start()
+        assert _wait(lambda: not t.is_alive())
+        t.join(5)
+        assert result == [False]
+    finally:
+        primary.close()  # a failed assertion must not leak the listening QLocalServer name
+        _drain()
     assert app_mod.notify_existing_instance(name, 50) is False
 
 
@@ -334,7 +353,7 @@ def test_plain_launch_forwards_show_to_running_instance(qapp, monkeypatch):
     assert sent == [(tray_mod.instance_name(), "show")]
 
 
-def test_standalone_trigger_toasts_only_on_signal(qapp, monkeypatch, tmp_path):
+def test_standalone_trigger_toasts_only_on_signal(qapp, monkeypatch, tmp_path, owned):
     """No running instance: one-shot react, toast iff signal, then a clean exit 0."""
     from PySide6.QtWidgets import QSystemTrayIcon
 
@@ -346,6 +365,8 @@ def test_standalone_trigger_toasts_only_on_signal(qapp, monkeypatch, tmp_path):
     monkeypatch.setattr(QSystemTrayIcon, "isSystemTrayAvailable", staticmethod(lambda: True))
     monkeypatch.setattr(app_mod, "TRIGGER_LINGER_MS", 10)
     monkeypatch.setattr(sb, "_orchestrator", lambda: FakeOrch())
+    real_bridge = sb.SplicesBridge
+    monkeypatch.setattr(sb, "SplicesBridge", lambda *a, **k: owned(real_bridge(*a, **k)))
     shown = []
     monkeypatch.setattr(QSystemTrayIcon, "showMessage", lambda self, *a: shown.append(a))
 
@@ -359,10 +380,12 @@ def test_standalone_trigger_toasts_only_on_signal(qapp, monkeypatch, tmp_path):
     assert [s[:2] for s in shown] == [("Strand: React", "nginx failed.")]
 
 
-def test_standalone_trigger_without_splice_exits_nonzero(qapp, monkeypatch, capsys):
+def test_standalone_trigger_without_splice_exits_nonzero(qapp, monkeypatch, capsys, owned):
     from strand.ui import splices_bridge as sb
 
     monkeypatch.setattr(tray_mod, "send_command", lambda *a, **k: False)
     monkeypatch.setattr(sb, "load_core", lambda: None)
+    real_bridge = sb.SplicesBridge
+    monkeypatch.setattr(sb, "SplicesBridge", lambda *a, **k: owned(real_bridge(*a, **k)))
     assert app_mod.main(["strand", "--trigger", "react"]) == 1
     assert "strand-splice" in capsys.readouterr().err

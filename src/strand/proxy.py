@@ -25,7 +25,7 @@ from .onboarding import reanchor_generic_user
 from .resolver import ContextResolver
 from .sanitize import sanitize_text
 from .session import IMAGE_PART_PREFIX, MAX_SESSION_ID_LEN
-from .tools.search import WEB_SEARCH_TOOL
+from .tools.search import WEB_SEARCH_TOOL, freshness_diagnostics
 from .tools.workspace import WORKSPACE_TOOLS, dispatch_tool_call, mutation_record, restore_backup
 
 logger = get_logger("proxy")
@@ -182,6 +182,8 @@ def _stream_outcome(raw: bytes) -> tuple[bool, bool]:
 GROUNDING_HEADER = "X-Strand-Grounding"
 # Response header carrying this request's snapshot-tracked workspace mutations (JSON list; drives UI undo pills).
 MUTATIONS_HEADER = "X-Strand-Mutations"
+# Non-secret web-search freshness flags (OBS-CTX-022): booleans and a count, never payloads.
+SEARCH_HEADER = "X-Strand-Search"
 MAX_MUTATION_RECORDS = 20
 
 _DELTA_SECTIONS = {
@@ -542,6 +544,7 @@ def create_app(
         streaming: bool,
         mutations: list[dict[str, str]],
         redact: bool = True,
+        search_diag: dict[str, Any] | None = None,
     ) -> httpx.Response:
         """JIT tool loop: run workspace tool calls locally and re-post until a final answer.
 
@@ -596,6 +599,13 @@ def create_app(
                 )
                 tool_message, followup = await _run_tool_call_full(call, roots, redact)
                 convo.append(tool_message)
+                if search_diag is not None and call["function"]["name"] == "web_search":
+                    try:
+                        found = json.loads(tool_message["content"])
+                    except ValueError:
+                        found = None
+                    search_diag.update(freshness_diagnostics(found, time.localtime().tm_year))
+                    logger.debug("Web search diagnostics: %s", search_diag)
                 try:
                     record = mutation_record(call["function"]["name"], json.loads(tool_message["content"]))
                 except ValueError:
@@ -861,10 +871,11 @@ def create_app(
         # Earlier-turn raw tool output and media are transient: keep only the syntheses.
         payload["messages"] = resolver.ledger.compact_history(payload["messages"])
         mutations: list[dict[str, str]] = []
+        search_diag: dict[str, Any] = {"ran": False}
         try:
             if cfg.tools_enabled or cfg.web_search_enabled:
                 payload["tools"] = _merge_tools(payload.get("tools"), cfg.tools_enabled, cfg.web_search_enabled)
-                upstream = await run_tool_loop(payload, headers, streaming, mutations, cfg.redact_secrets)
+                upstream = await run_tool_loop(payload, headers, streaming, mutations, cfg.redact_secrets, search_diag)
             else:
                 upstream = await post_upstream(payload, headers)
         except httpx.HTTPError as exc:
@@ -875,6 +886,8 @@ def create_app(
         out_headers = {GROUNDING_HEADER: grounding}
         if mutations:
             out_headers[MUTATIONS_HEADER] = json.dumps(mutations, separators=(",", ":"))
+        if cfg.web_search_enabled:
+            out_headers[SEARCH_HEADER] = json.dumps(search_diag, separators=(",", ":"))
         content_type = upstream.headers.get("content-type")
         if streaming and upstream.status_code < 400:
             logger.info("Upstream status=%d session=%r (streaming)", upstream.status_code, session_id)

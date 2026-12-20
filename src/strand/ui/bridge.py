@@ -1664,8 +1664,14 @@ class Bridge(QObject):
     def shutdown(self, timeout: float = 2.0) -> None:
         """Cancel every in-flight worker (stream and connection check) and join its thread.
 
-        Called when the window closes so no `strand-ui-io` thread outlives the GUI.
+        Called when the window closes so no `strand-ui-io` thread outlives the GUI. It also stops the
+        pacing, distilling and strike timers (idempotent; must run on the Bridge's own thread).
         """
+        for timer in (self._timer, self._distill_timer, self._strike_timer):
+            try:
+                timer.stop()
+            except RuntimeError:
+                pass  # the C++ timer is already destroyed (late second shutdown)
         with self._lock:
             self._abort_requested = True
             workers = list(self._workers.items())

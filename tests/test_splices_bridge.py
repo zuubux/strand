@@ -18,13 +18,6 @@ from strand_splice.core import SpliceOutcome, TriageReport  # noqa: E402
 from strand_splice.core.contract import SpliceResult  # noqa: E402
 
 
-@pytest.fixture(scope="module")
-def qapp():
-    from PySide6.QtWidgets import QApplication
-
-    return QApplication.instance() or QApplication([])
-
-
 @pytest.fixture
 def home(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))

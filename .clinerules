@@ -16,3 +16,10 @@
 - It exposes a standard `/v1/chat/completions` proxy endpoint.
 - Database: Embedded SQLite in WAL mode with `sqlite-vec`.
 - Storage is Entity-Relationship Triples (entities, edges, episodes), not raw markdown files.
+
+## 3. OBSERVATIONS.md Format Rules
+- Keep `## Open Index` updated with every non-resolved item (`| ID | Title | Status | Area |`).
+- Section `## 1. Open & In-Progress` holds only open/in-progress items in full (`### \`ID\`: Title`), each with a `- **Status:**` line and `- **Component:**` line.
+- Section `## 2. Resolved Ledger` holds all resolved items grouped under `### 2.x <Area>` subheadings, compact (component, fix, tests).
+- Always cross-reference related IDs in backticks (e.g., `` `OBS-UI-019` ``) so the HTML viewer links them automatically.
+- On close: cut the item from `## 1. Open & In-Progress`, remove its row from `## Open Index`, and add a compact entry under the matching `### 2.x` area in `## 2. Resolved Ledger`. Never append new open items to Section 2.

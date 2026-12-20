@@ -17,11 +17,27 @@ from strand.ui import bridge as bridge_mod  # noqa: E402
 from strand.ui.bridge import Bridge, parse_sse_line, resolve_endpoint, status_label  # noqa: E402
 
 
-@pytest.fixture(scope="module")
-def qapp():
-    from PySide6.QtGui import QGuiApplication
+_QML_LIVE: list = []  # engines created by this test; torn down by the `_qml_teardown` fixture
 
-    return QGuiApplication.instance() or QGuiApplication([])
+
+def _track_qml(engine):
+    """Register a QML engine so teardown runs even when the test body fails (OBS-TEST-023)."""
+    _QML_LIVE.append(engine)
+    return engine
+
+
+def _dispose_qml(engine):
+    """Hide the engine's windows and schedule its deletion now (idempotent)."""
+    if engine in _QML_LIVE:
+        _QML_LIVE.remove(engine)
+    try:
+        roots = engine.rootObjects() if hasattr(engine, "rootObjects") else []  # plain QQmlEngine: none
+        for obj in roots:
+            if hasattr(obj, "hide"):
+                obj.hide()
+        engine.deleteLater()
+    except RuntimeError:
+        pass  # the C++ engine is already gone
 
 
 @pytest.fixture(autouse=True)
@@ -51,6 +67,21 @@ def _drain_bridges(monkeypatch):
     QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete.value)
     QCoreApplication.processEvents()
     QCoreApplication.sendPostedEvents(None, 0)
+    QCoreApplication.processEvents()
+
+
+@pytest.fixture(autouse=True)
+def _qml_teardown(_drain_bridges):
+    """Delete every tracked QML engine/window after the test, pass or fail.
+
+    Depends on `_drain_bridges` so it tears down first: engines go before the Bridges they bind.
+    """
+    _QML_LIVE.clear()
+    yield
+    for engine in list(reversed(_QML_LIVE)):
+        _dispose_qml(engine)
+    _QML_LIVE.clear()
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete.value)
     QCoreApplication.processEvents()
 
 
@@ -221,18 +252,15 @@ def test_check_connection_status():
 def test_qml_loads_offscreen(qapp):
     from PySide6.QtCore import QUrl
     from PySide6.QtQml import QQmlApplicationEngine
-    from PySide6.QtQuickControls2 import QQuickStyle
 
     from strand.ui.app import MAIN_QML
 
-    QQuickStyle.setStyle("Basic")
     b = make_bridge(lambda r: httpx.Response(200, json={}))
-    engine = QQmlApplicationEngine()
+    engine = _track_qml(QQmlApplicationEngine())
     engine.rootContext().setContextProperty("bridge", b)
     engine.load(QUrl.fromLocalFile(str(MAIN_QML)))
     assert engine.rootObjects()
     assert engine.rootObjects()[0].property("title") == "Strand"
-    engine.deleteLater()
 
 
 # ---- model resolution: explicit > STRAND_UI_MODEL > config model_default > fallback ----
@@ -595,12 +623,10 @@ def test_abort_after_loop_closed_is_silent(qapp):
 def _load_window(b):
     from PySide6.QtCore import QUrl
     from PySide6.QtQml import QQmlApplicationEngine
-    from PySide6.QtQuickControls2 import QQuickStyle
 
     from strand.ui.app import MAIN_QML
 
-    QQuickStyle.setStyle("Basic")
-    engine = QQmlApplicationEngine()
+    engine = _track_qml(QQmlApplicationEngine())
     engine.rootContext().setContextProperty("bridge", b)
     engine.load(QUrl.fromLocalFile(str(MAIN_QML)))
     assert engine.rootObjects()
@@ -636,7 +662,6 @@ def test_qml_hotkey_actions_and_telemetry_tab(qapp):
     QMetaObject.invokeMethod(win, "handleEscape")  # idle Esc clears the input
     assert input_item.property("text") == ""
     b.shutdown()
-    engine.deleteLater()
 
 
 def test_qml_slash_command_is_handled_locally(qapp):
@@ -652,7 +677,6 @@ def test_qml_slash_command_is_handled_locally(qapp):
     assert b.modelName == "gemini-3.6-flash"
     assert input_item.property("text") == ""
     assert b.history == [] and requests == []
-    engine.deleteLater()
 
 
 def test_qml_note_bubbles_do_not_collapse(qapp):
@@ -690,13 +714,31 @@ def test_qml_note_bubbles_do_not_collapse(qapp):
     assert long_.height() < words * line_height * 0.5
     assert long_.height() > 2 * line_height  # it did wrap into multiple lines
     win.hide()
-    engine.deleteLater()
+
+
+def _wait_for_reply(win, bridge, object_name, timeout=10.0):
+    """Pump events until the streamed reply is fully rendered; return the `object_name` items.
+
+    Early-exit replacement for the old fixed 4 s polls: it returns as soon as the reply has
+    finished streaming (bridge idle, pacing buffer empty) and at least one item with
+    `object_name` exists, then runs a few more passes so layout settles. Fails on `timeout`.
+    """
+    import time
+
+    def items():
+        return [i for i in _walk(win.contentItem()) if i.objectName() == object_name]
+
+    assert _wait(lambda: not bridge.busy and bridge.buffered == 0 and bool(items()), timeout), (
+        f"reply never rendered an {object_name!r} (busy={bridge.busy}, buffered={bridge.buffered})"
+    )
+    for _ in range(5):  # let the TextMetrics-driven width bindings settle
+        QCoreApplication.processEvents()
+        time.sleep(0.01)
+    return items()
 
 
 def test_qml_assistant_prose_bubble_hugs_content(qapp):
     """Short replies shrink to a pill; long ones clamp to 78% of the list and wrap."""
-    import time
-
     from PySide6.QtCore import QMetaObject
 
     def widths(reply):
@@ -707,19 +749,8 @@ def test_qml_assistant_prose_bubble_hugs_content(qapp):
         win.show()
         win.findChild(object, "messageInput").setProperty("text", "hi")
         QMetaObject.invokeMethod(win, "send")
-        deadline = time.time() + 4
-        while time.time() < deadline:
-            QCoreApplication.processEvents()
-            time.sleep(0.01)
-
-        def walk(item):
-            for child in item.childItems():
-                yield child
-                yield from walk(child)
-
-        found = [i.width() for i in walk(win.contentItem()) if i.objectName() == "assistantBubble"]
-        win.hide()
-        engine.deleteLater()
+        found = [i.width() for i in _wait_for_reply(win, b, "assistantBubble")]
+        _dispose_qml(engine)
         return found
 
     (short,) = widths("Ok")
@@ -733,8 +764,6 @@ def test_qml_assistant_prose_bubble_hugs_content(qapp):
 
 def test_qml_assistant_prose_is_mouse_selectable(qapp):
     """Assistant prose is a read-only TextEdit with mouse selection enabled."""
-    import time
-
     from PySide6.QtCore import QMetaObject
 
     b = make_bridge(lambda r: httpx.Response(200, content=sse("Selectable **reply**.")))
@@ -744,23 +773,12 @@ def test_qml_assistant_prose_is_mouse_selectable(qapp):
     win.show()
     win.findChild(object, "messageInput").setProperty("text", "hi")
     QMetaObject.invokeMethod(win, "send")
-    deadline = time.time() + 4
-    while time.time() < deadline:
-        QCoreApplication.processEvents()
-        time.sleep(0.01)
-
-    def walk(item):
-        for child in item.childItems():
-            yield child
-            yield from walk(child)
-
-    prose = [i for i in walk(win.contentItem()) if i.objectName() == "assistantProse"]
+    prose = _wait_for_reply(win, b, "assistantProse")
     assert prose
     for item in prose:
         assert item.property("readOnly") is True
         assert item.property("selectByMouse") is True
     win.hide()
-    engine.deleteLater()
 
 
 def test_shutdown_cancels_hanging_stream_and_joins_worker(qapp):
@@ -783,6 +801,18 @@ def test_shutdown_cancels_hanging_stream_and_joins_worker(qapp):
     b.shutdown()
     assert not threads[0].is_alive()
     assert not b._workers
+    b.shutdown()  # idempotent
+
+
+def test_shutdown_stops_its_own_timers_and_is_idempotent(qapp):
+    """OBS-TEST-023: `shutdown()` owns the pacing, distilling and strike timers."""
+    b = make_bridge(lambda r: httpx.Response(200, content=sse("ok")))
+    b._timer.start()
+    b._begin_distilling()
+    b._begin_strike()
+    assert b._timer.isActive() and b._distill_timer.isActive() and b._strike_timer.isActive()
+    b.shutdown()
+    assert not (b._timer.isActive() or b._distill_timer.isActive() or b._strike_timer.isActive())
     b.shutdown()  # idempotent
 
 
@@ -815,7 +845,6 @@ def test_qml_typography_cascade_and_turn_geometry(qapp):
     notes = [i for i in _walk(win.contentItem()) if i.objectName() == "bubble"]
     assert len(notes) == 1 and notes[0].x() < 40  # left-aligned, unboxed
     win.hide()
-    engine.deleteLater()
 
 
 def test_qml_diff_helpers(qapp):
@@ -835,7 +864,6 @@ def test_qml_diff_helpers(qapp):
     assert call("isDiff", "diff", "") is True and call("isDiff", "python", "x") is False
     html = call("diffHtml", diff)
     assert "#f87171\">-old &lt;1&gt;" in html and "#34d399\">+new" in html
-    engine.deleteLater()
 
 
 # ---- Settings modal: config bridge and extractor probe ----
@@ -970,18 +998,15 @@ def test_qml_settings_modal_open_close(qapp, home):
     QMetaObject.invokeMethod(win, "openSettings")
     QMetaObject.invokeMethod(win, "closeSettings")  # backdrop / ✕ handler
     assert win.property("settingsOpen") is False
-    engine.deleteLater()
 
 
 def _load_window_with_splices(b, sb):
     from PySide6.QtCore import QUrl
     from PySide6.QtQml import QQmlApplicationEngine
-    from PySide6.QtQuickControls2 import QQuickStyle
 
     from strand.ui.app import MAIN_QML
 
-    QQuickStyle.setStyle("Basic")
-    engine = QQmlApplicationEngine()
+    engine = _track_qml(QQmlApplicationEngine())
     engine.rootContext().setContextProperty("bridge", b)
     engine.rootContext().setContextProperty("splicesBridge", sb)
     engine.load(QUrl.fromLocalFile(str(MAIN_QML)))
@@ -1091,7 +1116,6 @@ def test_qml_calibration_tabs_without_splices_bridge(qapp, home):
     QMetaObject.invokeMethod(win, "openSettings")
     assert win.property("settingsTab") == 0  # reopening starts on Calibration
     b.shutdown()
-    engine.deleteLater()
 
 
 def test_qml_splices_tab_with_bridge(qapp, home):
@@ -1123,7 +1147,6 @@ def test_qml_splices_tab_with_bridge(qapp, home):
     assert win.findChild(object, "splicesUnavailable").property("visible") is False
     QMetaObject.invokeMethod(win, "handleEscape")
     assert win.property("settingsOpen") is False
-    engine.deleteLater()
 
 
 def test_remember_command_feedback_and_parse(qapp, home):
@@ -1177,7 +1200,6 @@ def test_qml_decay_horizon_segments_persist(qapp, home, segment, enabled, days, 
     cfg = b.getConfig()
     assert cfg["decay_enabled"] is enabled
     assert cfg["decay_half_life_days"] == (days if days is not None else 30.0)
-    engine.deleteLater()
 
 
 def test_save_config_decay_half_life_validation(qapp, home):
@@ -1426,7 +1448,6 @@ def test_qml_assistant_flow_bubble_hugs_and_tab_flushes(qapp, home):
     assert win.property("assistantFamily") and win.property("assistantFamily") != win.property("monoFamily")
     QMetaObject.invokeMethod(win, "flushStream", Qt.ConnectionType.DirectConnection)  # idle: no-op
     win.hide()
-    engine.deleteLater()
 
 
 def test_split_blocks_neutralizes_markdown_images():
@@ -1459,11 +1480,10 @@ def test_egress_guard_installs_on_engine(qapp):
 
     from strand.ui.app import install_egress_guard
 
-    engine = QQmlEngine()
+    engine = _track_qml(QQmlEngine())
     factory = install_egress_guard(engine)
     assert factory is not None
     assert engine.networkAccessManager() is not None
-    engine.deleteLater()
 
 
 def test_is_configured_and_configure_engine_gemini(qapp, home):
@@ -1502,7 +1522,6 @@ def test_qml_welcome_card_first_run(qapp, home):
     card = win.findChild(object, "welcomeCard")
     assert card is not None and card.property("visible") is True
     assert win.property("welcomeActive") is True
-    engine.deleteLater()
 
 
 def test_qml_welcome_card_provider_selector(qapp, home):
@@ -1518,7 +1537,6 @@ def test_qml_welcome_card_provider_selector(qapp, home):
     assert model.property("editable") is True and model.property("editText") == "gemini-3.6-flash"
     assert win.findChild(object, "welcomeEndpointEdit").property("visible") is False
     assert win.findChild(object, "welcomeProbeStatus") is not None
-    engine.deleteLater()
 
 
 def test_qml_no_welcome_card_when_configured(qapp, home):
@@ -1526,7 +1544,6 @@ def test_qml_no_welcome_card_when_configured(qapp, home):
     engine, win = _load_window(b)
     assert win.property("welcomeActive") is False
     assert win.findChild(object, "welcomeCard").property("visible") is False
-    engine.deleteLater()
 
 
 # -- 3-beat conduit: grounding strike / distilling lifecycle -------------------------------
@@ -1606,13 +1623,11 @@ def test_send_message_activates_grounding(qapp):
 def test_conduit_glyph_wired_in_qml(qapp):
     from PySide6.QtCore import QUrl
     from PySide6.QtQml import QQmlApplicationEngine
-    from PySide6.QtQuickControls2 import QQuickStyle
 
     from strand.ui.app import MAIN_QML
 
-    QQuickStyle.setStyle("Basic")
     b = make_bridge(lambda r: httpx.Response(200, json={}))
-    engine = QQmlApplicationEngine()
+    engine = _track_qml(QQmlApplicationEngine())
     engine.rootContext().setContextProperty("bridge", b)
     engine.load(QUrl.fromLocalFile(str(MAIN_QML)))
     win = engine.rootObjects()[0]
@@ -1629,7 +1644,6 @@ def test_conduit_glyph_wired_in_qml(qapp):
     b._distill_timer.timeout.emit()
     assert glyph.property("active") is False and glyph.property("ingress") is False
     assert glyph.property("tint").name() == "#38bdf8" and glyph.property("phase") == 0
-    engine.deleteLater()
 
 
 def _run_probe(handler, url, key="", provider=""):
@@ -1845,7 +1859,6 @@ def test_active_stance_reads_memory_and_settings_card_is_read_only(qapp, home):
     assert win.findChild(object, "stancePlaceholder").property("visible") is False
     assert win.findChild(object, "stanceFooter") is None
     assert not hasattr(b, "activeStanceCount")
-    engine.deleteLater()
 
 
 def test_active_stance_recency_cap_and_provenance(qapp, home):
@@ -1976,7 +1989,6 @@ def test_qml_turn_model_exposes_mutations(qapp):
     b.backupReverted.emit("b1")
     QCoreApplication.processEvents()
     win.hide()
-    engine.deleteLater()
 
 
 def test_proxy_mutation_record_and_restore_endpoint(tmp_path, monkeypatch):
@@ -2217,7 +2229,6 @@ def test_qml_wizard_steps_and_copy(qapp, home):
     assert win.findChild(object, "wizardFinish").property("visible") is True
     QMetaObject.invokeMethod(win, "wizardBack", Qt.DirectConnection)
     assert win.property("wizardStep") == 3
-    engine.deleteLater()
 
 
 def test_complete_setup_writes_everything(qapp, home, monkeypatch):
@@ -2291,12 +2302,10 @@ def test_bridge_copy_to_clipboard(qapp):
 def test_artifact_plate_instantiates_offscreen(qapp):
     from PySide6.QtCore import QUrl
     from PySide6.QtQml import QQmlComponent, QQmlEngine
-    from PySide6.QtQuickControls2 import QQuickStyle
 
     from strand.ui.app import MAIN_QML
 
-    QQuickStyle.setStyle("Basic")
-    engine = QQmlEngine()
+    engine = _track_qml(QQmlEngine())
     engine.addImportPath(str(MAIN_QML.parent))
     comp = QQmlComponent(engine, QUrl.fromLocalFile(str(MAIN_QML.parent / "ArtifactPlate.qml")))
     plate = comp.create()
@@ -2308,7 +2317,6 @@ def test_artifact_plate_instantiates_offscreen(qapp):
     plate.setProperty("lang", "python")
     assert plate.property("badge") == "python"
     plate.deleteLater()
-    engine.deleteLater()
 
 
 def test_out_of_workspace_drop_is_staged_0600_and_cleaned(qapp, tmp_path):
@@ -2576,7 +2584,6 @@ def test_qml_theme_token_switching(qapp, home):
     assert horizon.property("text")
     win.findChild(object, "themeObsidian").click()
     assert win.property("textColor").name() == "#e6e9ed"
-    engine.deleteLater()
 
 
 def _walk_items(item):
@@ -2628,7 +2635,6 @@ def test_qml_active_stance_renders_wrapping_pill_cloud(qapp, home):
     ]
     assert len({round(l.mapToItem(flow, 0, 0).y()) for l in labels}) >= 1
     win.hide()
-    engine.deleteLater()
 
 
 def test_qml_active_stance_explicit_pill_is_amber(qapp, home):
@@ -2653,7 +2659,6 @@ def test_qml_active_stance_explicit_pill_is_amber(qapp, home):
     (label,) = labels
     assert (label.property("text"), label.property("color").name()) == ("Tabs", "#f59e0b")
     win.hide()
-    engine.deleteLater()
 
 
 def _run_upstream_probe(handler, url, key="", config=None):
@@ -2743,7 +2748,6 @@ def test_qml_upstream_routing_order_and_model_dropdown(qapp, home):
     assert win.findChild(object, "modelEdit") is None
     ys = [i.mapToItem(None, 0, 0).y() for i in (url, key, model, status)]
     assert ys[0] < ys[1] < ys[2] < ys[3]
-    engine.deleteLater()
 
 
 def test_active_stance_hides_faded_inferred_nodes_under_permanent(qapp, home):
@@ -2815,7 +2819,6 @@ def test_qml_lock_button_and_unlocked_banner_follow_private_mode(qapp):
     assert not b.privateMode
     assert lock.property("active") is False
     assert banner.property("visible") is False
-    engine.deleteLater()
 
 
 def test_save_config_model_default_syncs_live_model(qapp, home, monkeypatch):
@@ -2937,4 +2940,3 @@ def test_qml_telemetry_tab_selection(qapp, home):
     QMetaObject.invokeMethod(win, "toggleTelemetry")  # closed: opens straight on Telemetry
     assert win.property("settingsOpen") is True and win.property("settingsTab") == 2
     b.shutdown()
-    engine.deleteLater()

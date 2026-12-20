@@ -1,0 +1,385 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Strand — Observations Board</title>
+  <style>
+    :root {
+      --bg: #0a0c10;
+      --panel: #0d1117;
+      --card: #13171f;
+      --card-hover: #171c26;
+      --border: rgba(255, 255, 255, 0.08);
+      --border-strong: rgba(56, 189, 248, 0.45);
+      --text: #e6edf3;
+      --muted: #8b949e;
+      --cyan: #38bdf8;
+      --amber: #f59e0b;
+      --red: #f87171;
+      --green: #34d399;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: Inter, system-ui, -apple-system, sans-serif;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+      line-height: 1.5;
+      padding: 28px;
+    }
+    .wrap { max-width: 1120px; margin: 0 auto; }
+    header {
+      display: flex; flex-wrap: wrap; gap: 16px;
+      align-items: center; justify-content: space-between;
+      margin-bottom: 20px;
+    }
+    h1 { font-size: 18px; font-weight: 600; letter-spacing: 0.02em; }
+    .sub { color: var(--muted); font-size: 13px; }
+    .actions { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+    .btn {
+      background: var(--card); color: var(--text);
+      border: 1px solid var(--border); border-radius: 8px;
+      padding: 8px 12px; font-size: 12.5px; cursor: pointer;
+      transition: border-color 0.15s, background 0.15s;
+    }
+    .btn:hover { border-color: var(--border-strong); background: var(--card-hover); }
+    .dropzone {
+      border: 1px dashed rgba(56, 189, 248, 0.35);
+      background: var(--panel); border-radius: 12px;
+      padding: 14px 18px; margin-bottom: 18px;
+      display: flex; justify-content: space-between; align-items: center;
+      color: var(--muted); font-size: 13px;
+    }
+    .dropzone.drag { background: rgba(56, 189, 248, 0.08); color: var(--text); }
+    .stats {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+      gap: 12px; margin-bottom: 18px;
+    }
+    .stat {
+      background: var(--panel); border: 1px solid var(--border);
+      border-radius: 10px; padding: 12px 14px;
+    }
+    .stat .k { font-size: 11px; text-transform: uppercase; color: var(--muted); letter-spacing: 0.04em; }
+    .stat .v { font-size: 22px; font-weight: 600; font-family: var(--mono); margin-top: 2px; }
+    .controls {
+      display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 18px; align-items: center;
+    }
+    .pill {
+      background: var(--panel); border: 1px solid var(--border);
+      color: var(--muted); border-radius: 999px;
+      padding: 6px 12px; font-size: 12px; cursor: pointer;
+      transition: all 0.15s;
+    }
+    .pill:hover { color: var(--text); border-color: rgba(255,255,255,0.2); }
+    .pill.active {
+      color: var(--cyan); border-color: var(--border-strong);
+      background: rgba(56, 189, 248, 0.12);
+    }
+    input[type="search"] {
+      flex: 1; min-width: 220px;
+      background: var(--panel); border: 1px solid var(--border);
+      color: var(--text); border-radius: 8px; padding: 7px 12px;
+      font-size: 13px; outline: none;
+    }
+    input[type="search"]:focus { border-color: var(--border-strong); }
+    .grid { display: grid; gap: 10px; }
+    details.card {
+      background: var(--card); border: 1px solid var(--border);
+      border-radius: 10px; padding: 12px 16px;
+      transition: border-color 0.2s, box-shadow 0.2s;
+    }
+    details.card.flash {
+      border-color: var(--cyan);
+      box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.35);
+    }
+    summary {
+      list-style: none; cursor: pointer;
+      display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
+    }
+    summary::-webkit-details-marker { display: none; }
+    .id { font-family: var(--mono); font-size: 12.5px; color: var(--cyan); font-weight: 600; }
+    .title { font-size: 14px; font-weight: 500; flex: 1; min-width: 220px; }
+    .tag {
+      font-family: var(--mono); font-size: 11px;
+      padding: 2px 8px; border-radius: 999px;
+      border: 1px solid var(--border); color: var(--muted);
+      max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    }
+    .tag.open { color: var(--amber); border-color: rgba(245, 158, 11, 0.35); background: rgba(245, 158, 11, 0.1); }
+    .tag.resolved { color: var(--green); border-color: rgba(52, 211, 153, 0.3); background: rgba(52, 211, 153, 0.08); }
+    .tag.p0 { color: var(--red); border-color: rgba(248, 113, 113, 0.4); }
+    .tag.p1 { color: var(--amber); border-color: rgba(245, 158, 11, 0.4); }
+    .body {
+      margin-top: 12px; padding-top: 12px;
+      border-top: 1px solid var(--border);
+      font-size: 13px; color: var(--muted);
+    }
+    .md-line { margin: 4px 0; }
+    .md-bullet { margin: 4px 0 4px 16px; position: relative; }
+    .md-bullet::before {
+      content: "•"; position: absolute; left: -12px; color: rgba(56, 189, 248, 0.65);
+    }
+    .md-sub { margin: 3px 0 3px 32px; position: relative; }
+    .md-sub::before {
+      content: "–"; position: absolute; left: -12px; color: rgba(139, 148, 158, 0.7);
+    }
+    .body strong { color: var(--text); font-weight: 600; }
+    .body code {
+      font-family: var(--mono); font-size: 12px;
+      background: rgba(255, 255, 255, 0.05);
+      border: 1px solid rgba(255, 255, 255, 0.07);
+      padding: 1px 5px; border-radius: 4px; color: #c9d1d9;
+    }
+    .xref {
+      font-family: var(--mono); font-size: 11.5px;
+      color: var(--cyan); background: rgba(56, 189, 248, 0.08);
+      border: 1px solid rgba(56, 189, 248, 0.25);
+      border-radius: 4px; padding: 0 5px; cursor: pointer;
+    }
+    .xref:hover { background: rgba(56, 189, 248, 0.18); }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div>
+        <h1>Strand Observations Board</h1>
+        <div class="sub" id="sourceLabel">Load OBSERVATIONS.md to inspect open and resolved items</div>
+      </div>
+      <div class="actions">
+        <button class="btn" id="copyIdsBtn" title="Copy currently filtered IDs to clipboard">Copy Filtered IDs</button>
+        <label class="btn" for="fileInput">Choose OBSERVATIONS.md</label>
+        <input type="file" id="fileInput" accept=".md,text/markdown,text/plain" hidden />
+      </div>
+    </header>
+
+    <div class="dropzone" id="dropzone">
+      <span>Drag &amp; drop <code>OBSERVATIONS.md</code> here (100% local, zero network calls).</span>
+      <span id="countsHint">0 items loaded</span>
+    </div>
+
+    <div class="stats">
+      <div class="stat"><div class="k">Open / In-Progress</div><div class="v" id="statOpen" style="color:var(--amber)">0</div></div>
+      <div class="stat"><div class="k">Resolved</div><div class="v" id="statResolved" style="color:var(--green)">0</div></div>
+      <div class="stat"><div class="k">P0 / P1 Flagged</div><div class="v" id="statHigh" style="color:var(--red)">0</div></div>
+    </div>
+
+    <div class="controls">
+      <button class="pill active" data-state="open">Open</button>
+      <button class="pill" data-state="resolved">Resolved</button>
+      <button class="pill" data-state="all">All</button>
+      <button class="pill" data-sev="P0">P0</button>
+      <button class="pill" data-sev="P1">P1</button>
+      <input type="search" id="search" placeholder="Filter by ID, component, fix, or audit (F-01, R1)..." />
+    </div>
+
+    <div class="grid" id="list"></div>
+  </div>
+
+  <script>
+    const state = { items: [], statusFilter: 'open', sevFilter: null, q: '' };
+    const ID_PATTERN = /\b((?:OBS|SEC|BUG|ERG|PERF|WS|NET|PUB)-[A-Z0-9]+(?:-[A-Z0-9]+)*)\b/g;
+
+    function parseOpenIndexAreas(lines) {
+      const map = {};
+      let inIndex = false;
+      for (const line of lines) {
+        if (/^##\s+Open Index/i.test(line)) { inIndex = true; continue; }
+        if (inIndex && /^##\s+/.test(line)) { break; }
+        if (inIndex && line.trim().startsWith('|')) {
+          const cols = line.split('|').map(c => c.trim()).filter(Boolean);
+          if (cols.length >= 4 && !cols[0].startsWith('---') && cols[0].toLowerCase() !== 'id') {
+            const id = cols[0].replace(/`/g, '').trim();
+            const area = cols[3].replace(/`/g, '').trim();
+            if (id && area) map[id] = area;
+          }
+        }
+      }
+      return map;
+    }
+
+    function parseObservations(md) {
+      const lines = md.split(/\r?\n/);
+      const indexAreas = parseOpenIndexAreas(lines);
+      let section = 'other';
+      let area = 'General';
+      let current = null;
+      const out = [];
+
+      const flush = () => {
+        if (!current) return;
+        const text = current.lines.join('\n').trim();
+        const sevMatch = text.match(/\b(P0|P1|P2)\b/);
+        current.sev = sevMatch ? sevMatch[1] : '';
+        if (current.status === 'open') {
+          if (indexAreas[current.id]) {
+            current.area = indexAreas[current.id];
+          } else {
+            const compMatch = text.match(/\*\*Component:\*\*\s*([^\n]+)/);
+            if (compMatch) current.area = compMatch[1].replace(/`/g, '').replace(/src\/strand\//g, '').trim();
+          }
+        }
+        current.text = text;
+        out.push(current);
+        current = null;
+      };
+
+      for (const line of lines) {
+        if (/^##\s+1\./.test(line)) { flush(); section = 'open'; area = 'General'; continue; }
+        if (/^##\s+2\./.test(line)) { flush(); section = 'resolved'; area = 'General'; continue; }
+        const subArea = line.match(/^###\s+2\.\d+\s+(.+)/);
+        if (subArea) { flush(); area = subArea[1].trim(); continue; }
+
+        const itemMatch = line.match(/^###\s+`?([^`:\s]+)`?(?:\s*&\s*`?[^`:\s]+`?)?:\s*(.+)/);
+        if (itemMatch) {
+          flush();
+          const isOpen = section === 'open' && !/\bResolved\b/i.test(line);
+          current = {
+            id: itemMatch[1].trim(),
+            title: itemMatch[2].replace(/\s*—\s*\*\*Resolved\*\*/i, '').trim(),
+            status: isOpen ? 'open' : 'resolved',
+            area,
+            lines: []
+          };
+          continue;
+        }
+        if (current) current.lines.push(line);
+      }
+      flush();
+      return out;
+    }
+
+    function esc(s) {
+      return String(s).replace(/[&<>"']/g, c => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
+    }
+
+    function formatInline(raw, knownIds, selfId) {
+      let html = esc(raw);
+      html = html.replace(/`([^`]+)`/g, (_, code) => {
+        if (knownIds.has(code) && code !== selfId) {
+          return `<button type="button" class="xref" data-jump="${esc(code)}">${esc(code)}</button>`;
+        }
+        return `<code>${code}</code>`;
+      });
+      html = html.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+      return html;
+    }
+
+    function renderBody(text, knownIds, selfId) {
+      return text.split('\n').map(line => {
+        if (/^\s{2,}[-*]\s+/.test(line)) {
+          return `<div class="md-sub">${formatInline(line.replace(/^\s+[-*]\s+/, ''), knownIds, selfId)}</div>`;
+        }
+        if (/^\s*[-*]\s+/.test(line)) {
+          return `<div class="md-bullet">${formatInline(line.replace(/^\s*[-*]\s+/, ''), knownIds, selfId)}</div>`;
+        }
+        if (!line.trim()) return '';
+        return `<div class="md-line">${formatInline(line, knownIds, selfId)}</div>`;
+      }).join('');
+    }
+
+    function render() {
+      const openCount = state.items.filter(i => i.status === 'open').length;
+      const resCount = state.items.filter(i => i.status === 'resolved').length;
+      const highCount = state.items.filter(i => i.sev === 'P0' || i.sev === 'P1').length;
+
+      document.getElementById('statOpen').textContent = openCount;
+      document.getElementById('statResolved').textContent = resCount;
+      document.getElementById('statHigh').textContent = highCount;
+      document.getElementById('countsHint').textContent = `${state.items.length} parsed`;
+
+      const knownIds = new Set(state.items.map(i => i.id));
+      const q = state.q.toLowerCase();
+      const filtered = state.items.filter(i => {
+        if (state.statusFilter !== 'all' && i.status !== state.statusFilter) return false;
+        if (state.sevFilter && i.sev !== state.sevFilter) return false;
+        if (q && !`${i.id} ${i.title} ${i.area} ${i.text}`.toLowerCase().includes(q)) return false;
+        return true;
+      });
+
+      const list = document.getElementById('list');
+      list.innerHTML = filtered.map(i => `
+        <details class="card" id="card-${esc(i.id)}" ${i.status === 'open' ? 'open' : ''}>
+          <summary>
+            <span class="id">${esc(i.id)}</span>
+            <span class="title">${esc(i.title)}</span>
+            ${i.sev ? `<span class="tag ${i.sev.toLowerCase()}">${esc(i.sev)}</span>` : ''}
+            <span class="tag" title="${esc(i.area)}">${esc(i.area)}</span>
+            <span class="tag ${i.status}">${i.status === 'open' ? 'OPEN' : 'RESOLVED'}</span>
+          </summary>
+          <div class="body">${renderBody(i.text, knownIds, i.id)}</div>
+        </details>
+      `).join('');
+
+      list.querySelectorAll('.xref').forEach(btn => {
+        btn.addEventListener('click', () => jumpToId(btn.dataset.jump));
+      });
+    }
+
+    function jumpToId(targetId) {
+      state.statusFilter = 'all';
+      state.sevFilter = null;
+      state.q = '';
+      document.getElementById('search').value = '';
+      document.querySelectorAll('.pill[data-state]').forEach(b => b.classList.toggle('active', b.dataset.state === 'all'));
+      document.querySelectorAll('.pill[data-sev]').forEach(b => b.classList.remove('active'));
+      render();
+      const el = document.getElementById(`card-${targetId}`);
+      if (el) {
+        el.open = true;
+        el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        el.classList.add('flash');
+        setTimeout(() => el.classList.remove('flash'), 1200);
+      }
+    }
+
+    async function loadFile(file) {
+      if (!file) return;
+      const text = await file.text();
+      state.items = parseObservations(text);
+      document.getElementById('sourceLabel').textContent = `Loaded ${file.name}`;
+      render();
+    }
+
+    document.getElementById('fileInput').addEventListener('change', e => loadFile(e.target.files[0]));
+    const dz = document.getElementById('dropzone');
+    dz.addEventListener('dragover', e => { e.preventDefault(); dz.classList.add('drag'); });
+    dz.addEventListener('dragleave', () => dz.classList.remove('drag'));
+    dz.addEventListener('drop', e => { e.preventDefault(); dz.classList.remove('drag'); loadFile(e.dataTransfer.files[0]); });
+
+    document.getElementById('copyIdsBtn').addEventListener('click', async () => {
+      const ids = Array.from(document.querySelectorAll('#list details.card .id')).map(el => el.textContent).join(', ');
+      if (!ids) return;
+      try {
+        await navigator.clipboard.writeText(ids);
+        const btn = document.getElementById('copyIdsBtn');
+        const prev = btn.textContent;
+        btn.textContent = 'Copied!';
+        setTimeout(() => { btn.textContent = prev; }, 1200);
+      } catch (_) {}
+    });
+
+    document.querySelectorAll('.pill[data-state]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('.pill[data-state]').forEach(b => b.classList.remove('active'));
+        btn.classList.add('active');
+        state.statusFilter = btn.dataset.state;
+        render();
+      });
+    });
+
+    document.querySelectorAll('.pill[data-sev]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const next = state.sevFilter === btn.dataset.sev ? null : btn.dataset.sev;
+        state.sevFilter = next;
+        document.querySelectorAll('.pill[data-sev]').forEach(b => b.classList.toggle('active', b.dataset.sev === next));
+        render();
+      });
+    });
+
+    document.getElementById('search').addEventListener('input', e => { state.q = e.target.value; render(); });
+  </script>
+</body>
+</html>

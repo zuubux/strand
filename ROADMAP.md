@@ -129,4 +129,4 @@ See `CONSTRAINTS.md` (import boundary, modularity rule) and `ARCHITECTURE.md` Se
   - Privacy: private entities are immune to public merge/upsert (`PRIV-001`); private context is not replayed into non-private turns (`PRIV-002`); uncorroborated Model B `user_explicit` claims are downgraded and `user_explicit` edges are protected from uncorroborated deprecation (`PRIV-003`, `PRIV-004`).
   - Security/perf: linear PEM redaction and bounded heuristics (`SEC-002`, `PERF-001`); Strand config dirs denied to read tools and `.envrc`, `.vscode/`, `conftest.py` write-protected (`SEC-001`, `SEC-003`); grep fallback timeout (`SEC-004`); restore endpoint 415/413 ingress checks (`SEC-005`).
   - Documented in `ARCHITECTURE.md` Section 8.
-
+- [x] **OBS-CTX-022 Freshness & Non-Concession Contract**: `BEDROCK_INVARIANT` flags unverified/undated time-bound claims and forbids reflexive concession on user corrections; `freshness_diagnostics` and the `X-Strand-Search` header expose whether web search ran and whether results were dated/fresh, with no payload persistence and no DDL. Tests: `tests/test_search.py`.

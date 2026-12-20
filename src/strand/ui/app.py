@@ -265,15 +265,28 @@ def run_standalone_trigger(app, splices, controller, tray) -> int:
     if tray is not None:
         tray.show()
     splices.notificationRequested.connect(controller.show_message)
-    finished = QTimer()
+    finished = QTimer(app)  # app-owned: never a parentless timer that outlives this call
     finished.setSingleShot(True)
     finished.timeout.connect(app.quit)
-    splices.busyChanged.connect(
-        lambda: splices.idle and not finished.isActive() and finished.start(TRIGGER_LINGER_MS)
-    )
-    QTimer.singleShot(TRIGGER_TIMEOUT_MS, app.quit)
+
+    def on_busy_changed():
+        return splices.idle and not finished.isActive() and finished.start(TRIGGER_LINGER_MS)
+
+    splices.busyChanged.connect(on_busy_changed)
+    deadline = QTimer(app)
+    deadline.setSingleShot(True)
+    deadline.timeout.connect(app.quit)
+    deadline.start(TRIGGER_TIMEOUT_MS)
     splices.triggerReact()
     code = app.exec()
+    try:
+        splices.busyChanged.disconnect(on_busy_changed)
+    except (RuntimeError, TypeError):  # already disconnected or the bridge is gone
+        pass
+    finished.stop()
+    deadline.stop()
+    finished.deleteLater()
+    deadline.deleteLater()
     splices.shutdown()
     if tray is not None:
         tray.hide()

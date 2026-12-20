@@ -145,3 +145,120 @@ def test_proxy_executes_web_search_tool_call_and_never_persists(tmp_path, monkey
     assert tool["role"] == "tool" and tool["tool_call_id"] == "call_ws"
     assert "Horsepower is 300 hp." in tool["content"]
     assert "Horsepower is 300 hp." not in dump  # ephemeral boundary
+
+
+# --- OBS-CTX-022: freshness contract, non-concession and search diagnostics ---------------------
+
+def test_freshness_diagnostics_flags_stale_undated_and_fresh_results():
+    stale = [{"title": "Lease deal", "url": "https://a.test", "snippet": "Offer valid through June 2025."}]
+    undated = [{"title": "Lease deal", "url": "https://a.test", "snippet": "Great offers today."}]
+    fresh = [{"title": "Lease deal 2026", "url": "https://a.test", "snippet": "New 2026 offer."}]
+    assert search.freshness_diagnostics(stale, 2026) == {"ran": True, "results": 1, "ok": True, "dated": True, "fresh": False}
+    assert search.freshness_diagnostics({"results": undated}, 2026)["dated"] is False
+    assert search.freshness_diagnostics(undated, 2026)["fresh"] is False
+    assert search.freshness_diagnostics(fresh, 2026)["fresh"] is True
+    failed = search.freshness_diagnostics({"error": UNAVAILABLE}, 2026)
+    assert failed == {"ran": True, "results": 0, "ok": False, "dated": False, "fresh": False}
+    assert search.freshness_diagnostics(None, 2026)["ok"] is False
+
+
+def test_freshness_diagnostics_never_carries_payload_text():
+    items = [{"title": "SECRET-TITLE 2020", "url": "https://x.test/SECRET-URL", "snippet": "SECRET-SNIPPET"}]
+    assert "SECRET" not in json.dumps(search.freshness_diagnostics(items, 2026))
+
+
+def test_contract_covers_unverified_time_bound_claims_and_non_concession():
+    from strand.common import BEDROCK_INVARIANT
+
+    text = BEDROCK_INVARIANT.lower()
+    assert "time-bound" in text and "incentives" in text and "laws" in text
+    assert "unverified or undated" in text and "outdated" in text
+    assert "correction" in text and "not evidence" in text and "reflexively" in text
+    assert len(BEDROCK_INVARIANT) < 1400  # low-token: no second critique loop, one concise rule
+
+
+def _search_turn(tmp_path, monkeypatch, html, web_search_enabled=True):
+    patch_client(monkeypatch, lambda r: httpx.Response(200, text=html))
+    seen: list[dict] = []
+
+    def responder(request: httpx.Request) -> httpx.Response:
+        seen.append(json.loads(request.content))
+        if len(seen) == 1:
+            call = {
+                "id": "call_ws",
+                "type": "function",
+                "function": {"name": "web_search", "arguments": json.dumps({"query": "lease incentive"})},
+            }
+            message, finish = {"role": "assistant", "content": None, "tool_calls": [call]}, "tool_calls"
+        else:
+            message, finish = {"role": "assistant", "content": "Unverified; may be outdated."}, "stop"
+        return httpx.Response(200, json={"choices": [{"index": 0, "message": message, "finish_reason": finish}]})
+
+    async def scenario():
+        upstream = httpx.AsyncClient(transport=httpx.MockTransport(responder))
+        db_path = tmp_path / "m.db"
+        async with DatabaseManager(db_path) as db:
+            config = Config(model_default="test-model", upstream_url="http://upstream.test/v1", upstream_api_key="sk-test", web_search_enabled=web_search_enabled)
+            app = create_app(config, ContextResolver(db, SessionLedger()), upstream)
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://strand") as client:
+                body = {"messages": [{"role": "user", "content": "Is the lease incentive still on?"}]}
+                response = await client.post("/v1/chat/completions", json=body)
+            tasks = list(app.state.background_tasks)
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
+            await upstream.aclose()
+        return response, _dump(db_path), seen
+
+    return asyncio.run(scenario())
+
+
+def test_proxy_reports_stale_search_without_persisting_payload(tmp_path, monkeypatch):
+    stale_html = SAMPLE_HTML.replace("Horsepower is <b>300</b> hp.", "Lease cash expired <b>June 2019</b>.")
+    response, dump, _ = _search_turn(tmp_path, monkeypatch, stale_html)
+    diag = json.loads(response.headers["x-strand-search"])
+    assert diag == {"ran": True, "results": 2, "ok": True, "dated": True, "fresh": False}
+    assert "June 2019" not in response.headers["x-strand-search"]
+    assert "Lease cash expired" not in dump and "example.com" not in dump
+
+
+def test_proxy_reports_undated_and_failed_search(tmp_path, monkeypatch):
+    response, _, _ = _search_turn(tmp_path, monkeypatch, SAMPLE_HTML)
+    diag = json.loads(response.headers["x-strand-search"])
+    assert diag["ran"] is True and diag["dated"] is False and diag["fresh"] is False
+    response, _, _ = _search_turn(tmp_path, monkeypatch, "<html></html>")
+    assert json.loads(response.headers["x-strand-search"]) == {"ran": True, "results": 0, "ok": False, "dated": False, "fresh": False}
+
+
+def test_proxy_search_header_says_not_run_when_model_skips_search(tmp_path, monkeypatch):
+    async def scenario():
+        upstream = httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(200, json={"choices": [{"index": 0, "message": {"role": "assistant", "content": "Hi."}, "finish_reason": "stop"}]})))
+        async with DatabaseManager(tmp_path / "m.db") as db:
+            config = Config(model_default="test-model", upstream_url="http://upstream.test/v1", upstream_api_key="sk-test", web_search_enabled=True)
+            app = create_app(config, ContextResolver(db, SessionLedger()), upstream)
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://strand") as client:
+                response = await client.post("/v1/chat/completions", json={"messages": [{"role": "user", "content": "Hello there"}]})
+            tasks = list(app.state.background_tasks)
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
+            await upstream.aclose()
+        return response
+
+    response = asyncio.run(scenario())
+    assert json.loads(response.headers["x-strand-search"]) == {"ran": False}
+
+
+def test_proxy_omits_search_header_when_web_search_disabled(tmp_path, monkeypatch):
+    async def scenario():
+        upstream = httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(200, json={"choices": [{"index": 0, "message": {"role": "assistant", "content": "Hi."}, "finish_reason": "stop"}]})))
+        async with DatabaseManager(tmp_path / "m.db") as db:
+            config = Config(model_default="test-model", upstream_url="http://upstream.test/v1", upstream_api_key="sk-test", web_search_enabled=False, tools_enabled=False)
+            app = create_app(config, ContextResolver(db, SessionLedger()), upstream)
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://strand") as client:
+                response = await client.post("/v1/chat/completions", json={"messages": [{"role": "user", "content": "Hello there"}]})
+            tasks = list(app.state.background_tasks)
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
+            await upstream.aclose()
+        return response
+
+    assert "x-strand-search" not in asyncio.run(scenario()).headers

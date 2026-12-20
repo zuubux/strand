@@ -5,6 +5,7 @@ never persisted. The outbound query is scrubbed with `sanitize_text` first. Ever
 (timeout, rate limit, empty parse) collapses to one generic error dictionary; nothing raises.
 """
 
+import re
 from html.parser import HTMLParser
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlsplit
@@ -126,3 +127,30 @@ def web_search(query: str, max_results: int = DEFAULT_MAX_RESULTS) -> list[dict[
     except Exception:  # noqa: BLE001 - fail closed: timeouts, transport and parse errors
         return unavailable
     return results or unavailable
+
+
+_YEAR_RE = re.compile(r"\b(?:19|20)\d{2}\b")
+
+
+def freshness_diagnostics(result: Any, current_year: int) -> dict[str, Any]:
+    """Non-secret freshness flags for one `web_search` result (OBS-CTX-022).
+
+    Only booleans and a count are returned (never titles, URLs or snippets), so the dict is safe
+    for debug logs and response headers. `dated` is true when any title/snippet carries a
+    four-digit year; `fresh` when the newest such year is `current_year` or later.
+    """
+    items = result.get("results") if isinstance(result, dict) else result
+    if not isinstance(items, list):
+        items = []
+    years: list[int] = []
+    for item in items:
+        if isinstance(item, dict):
+            text = f"{item.get('title', '')} {item.get('snippet', '')}"
+            years += [int(y) for y in _YEAR_RE.findall(text)]
+    return {
+        "ran": True,
+        "results": len(items),
+        "ok": bool(items),
+        "dated": bool(years),
+        "fresh": bool(years) and max(years) >= current_year,
+    }
