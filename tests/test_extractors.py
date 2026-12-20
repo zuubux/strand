@@ -443,3 +443,31 @@ def test_failing_extractor_logs_masked_url(caplog):
         parent.removeHandler(caplog.handler)
     assert "hunter2" not in caplog.text
     assert "user:********@slm.test" in caplog.text
+
+
+def _capture_body(**kwargs):
+    seen = {}
+
+    def handler(request):
+        seen["body"] = json.loads(request.content)
+        return reply(json.dumps(GOOD))
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    run(LLMExtractor("http://slm.test/v1", "tiny", client=client, **kwargs)(QUERY, RESPONSE))
+    return seen["body"]
+
+
+def test_extractor_payload_sets_short_default_keep_alive():
+    body = _capture_body()
+    assert body["keep_alive"] == "2m"
+    assert body["keep_alive"] not in (0, "0", -1, "-1")
+
+
+def test_extractor_keep_alive_is_configurable():
+    assert _capture_body(keep_alive="5m")["keep_alive"] == "5m"
+
+
+def test_extractor_empty_keep_alive_is_omitted_for_non_ollama_endpoints():
+    body = _capture_body(keep_alive="")
+    assert "keep_alive" not in body
+    assert body["model"] == "tiny" and body["stream"] is False

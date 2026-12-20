@@ -22,6 +22,7 @@ logger = get_logger("extractors")
 DEFAULT_EXTRACTOR_URL = "http://127.0.0.1:11434/v1"
 _TIMEOUT = httpx.Timeout(60.0, connect=5.0)
 _MAX_INPUT_CHARS = 6000
+DEFAULT_KEEP_ALIVE = "2m"  # idle TTL; mirrors compactor.DEFAULT_KEEP_ALIVE (OBS-CMP-021)
 
 SYSTEM_PROMPT = EXTRACTOR_SYSTEM_PROMPT  # backwards-compatible alias (prompt lives in prompts.py)
 
@@ -183,11 +184,13 @@ class LLMExtractor:
         model_name: str,
         api_key: str = "ollama",
         client: httpx.AsyncClient | None = None,
+        keep_alive: str = DEFAULT_KEEP_ALIVE,
     ) -> None:
         self.url = base_url.rstrip("/") + "/chat/completions"
         self.model_name = model_name
         self.api_key = api_key
         self._client = client
+        self.keep_alive = keep_alive
 
     async def __call__(self, query: str, response: str) -> Extraction:
         response = strip_think(response)
@@ -196,6 +199,9 @@ class LLMExtractor:
             "model": self.model_name,
             "temperature": 0,
             "stream": False,
+            # Ollama extension: unload after a short idle TTL instead of inheriting OLLAMA_KEEP_ALIVE=-1.
+            # Empty string omits the field so strict OpenAI-compatible servers see a plain payload.
+            **({"keep_alive": self.keep_alive} if self.keep_alive else {}),
             "messages": [
                 {"role": "system", "content": SYSTEM_PROMPT},
                 {
