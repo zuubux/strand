@@ -909,8 +909,16 @@ def create_app(
                     yield chunk
                 completed = True
             except (GeneratorExit, asyncio.CancelledError):
-                logger.warning("Client disconnected mid-stream session=%r; session reset", session_id)
-                resolver.ledger.reset(session_id)
+                # A client that stops reading right after `[DONE]`/the final chunk closes the
+                # generator while it is suspended at the last `yield`, before upstream EOF is
+                # observed. That is a completed turn, not an abort: distill it.
+                finished, errored = _stream_outcome(b"".join(collected))
+                if finished and not errored:
+                    logger.debug("Client closed after a complete stream session=%r", session_id)
+                    schedule_distillation(session_id, query, _stream_text(b"".join(collected)), allow_private, distill)
+                else:
+                    logger.warning("Client disconnected mid-stream session=%r; session reset", session_id)
+                    resolver.ledger.reset(session_id)
                 await asyncio.shield(upstream.aclose())
                 raise
             except httpx.HTTPError as exc:

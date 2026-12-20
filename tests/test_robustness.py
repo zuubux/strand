@@ -164,6 +164,100 @@ def test_cancellation_mid_stream_resets_ledger_and_closes_upstream(tmp_path):
     assert "s1" not in ledger
 
 
+def _close_after_last_chunk(tmp_path, body, headers=None):
+    """Raw-ASGI turn whose client aborts the moment it receives the `[DONE]` body chunk."""
+
+    async def go():
+        upstream = httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda _r: httpx.Response(
+                    200, stream=httpx.ByteStream(body), headers={"content-type": "text/event-stream"}
+                )
+            )
+        )
+        engine = RecordingEngine()
+        async with DatabaseManager(tmp_path / "m.db") as db:
+            await db.upsert_entity("Marcus", "person", "Staff engineer")
+            ledger = SessionLedger()
+            app = create_app(
+                Config(model_default="test-model", upstream_url="http://upstream.test/v1"),
+                ContextResolver(db, ledger),
+                upstream,
+                engine,
+            )
+            sent = {"started": False}
+            disconnect = asyncio.Event()
+
+            async def receive():
+                if not sent["started"]:
+                    sent["started"] = True
+                    req = json.dumps(
+                        {
+                            "stream": True,
+                            "session_id": "s1",
+                            "messages": [{"role": "user", "content": "Tell me about Marcus"}],
+                        }
+                    ).encode()
+                    return {"type": "http.request", "body": req, "more_body": False}
+                await disconnect.wait()
+                return {"type": "http.disconnect"}
+
+            async def send(message):
+                # Client "closes" as soon as it has received the [DONE] chunk.
+                if message["type"] == "http.response.body" and b"[DONE]" in message.get("body", b""):
+                    disconnect.set()
+                    raise asyncio.CancelledError
+
+            hdrs = [(b"content-type", b"application/json"), (b"host", b"strand")]
+            hdrs += [(k.encode(), v.encode()) for k, v in (headers or {}).items()]
+            scope = {
+                "type": "http",
+                "asgi": {"version": "3.0"},
+                "http_version": "1.1",
+                "method": "POST",
+                "path": "/v1/chat/completions",
+                "raw_path": b"/v1/chat/completions",
+                "query_string": b"",
+                "headers": hdrs,
+                "server": ("strand", 80),
+                "client": ("127.0.0.1", 1),
+                "scheme": "http",
+            }
+            try:
+                await app(scope, receive, send)
+            except BaseException:  # noqa: BLE001 - the simulated client close surfaces here
+                pass
+            for task in list(app.state.background_tasks):
+                await task
+            await upstream.aclose()
+        return engine, ledger
+
+    return run(go())
+
+
+def test_client_closing_after_done_distills_without_reset_or_warning(tmp_path, caplog):
+    import logging
+
+    body = sse(chunk("Hello"), chunk(" there", finish="stop"))
+    with caplog.at_level(logging.DEBUG, logger="strand"):
+        engine, ledger = _close_after_last_chunk(tmp_path, body)
+    assert engine.calls == [("s1", "Tell me about Marcus", "Hello there")]
+    assert "s1" in ledger
+    assert not [r for r in caplog.records if "Client disconnected" in r.getMessage()]
+
+
+def test_client_closing_after_done_still_honors_distill_opt_out(tmp_path):
+    body = sse(chunk("Hello", finish="stop"))
+    engine, _ = _close_after_last_chunk(tmp_path, body, {"x-strand-distill": "false"})
+    assert engine.calls == []
+
+
+def test_client_closing_after_done_never_distills_private_exchange(tmp_path):
+    body = sse(chunk("Hello", finish="stop"))
+    engine, _ = _close_after_last_chunk(tmp_path, body, {"x-strand-allow-private": "true"})
+    assert engine.calls == []
+
+
 def test_in_stream_error_event_skips_distillation_and_resets_ledger(tmp_path):
     body = sse(chunk("partial"), {"error": {"message": "overloaded", "type": "server_error"}})
     raw, engine, ledger = run(drive(tmp_path, httpx.ByteStream(body)))
