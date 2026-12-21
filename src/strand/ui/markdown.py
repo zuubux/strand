@@ -13,9 +13,29 @@ COMMAND_RE = re.compile(r"^/([A-Za-z]+)(?:[ \t]+(.*))?$", re.DOTALL)
 FENCE_RE = re.compile(r"^[ \t]{0,3}```[ \t]*([\w+.#-]*)[ \t]*$")
 # Markdown images (`![alt](url)`, `![alt][ref]`, `![alt]`): Qt Quick fetches these over the network.
 IMAGE_RE = re.compile(r"!\[([^\]]*)\](?:\((?:[^()]|\([^()]*\))*\)|\[[^\]]*\])?")
+# Single source of truth for client-side slash commands: `Bridge.runCommand` dispatch, `HELP_TEXT`
+# and the QML autocomplete popover (`Bridge.commands`) all derive from this table.
+COMMANDS: tuple[dict[str, Any], ...] = (
+    {"name": "new", "syntax": "/new", "summary": "fresh session", "takesArg": False},
+    {
+        "name": "private",
+        "syntax": "/private on|off",
+        "summary": "send X-Strand-Allow-Private",
+        "takesArg": True,
+    },
+    {"name": "model", "syntax": "/model <name>", "summary": "switch model", "takesArg": True},
+    {
+        "name": "remember",
+        "syntax": "/remember <note>",
+        "summary": "anchor a note into memory",
+        "takesArg": True,
+    },
+    {"name": "help", "syntax": "/help", "summary": "list commands", "takesArg": False},
+)
 HELP_TEXT = (
-    "Commands: /new (fresh session), /private on|off (send X-Strand-Allow-Private), "
-    "/model <name> (switch model), /remember <note> (anchor a note into memory), /help. Ctrl+L new session, Ctrl+D diagnostics, Esc stop/clear."
+    "Commands: "
+    + ", ".join(f"{c['syntax']} ({c['summary']})" for c in COMMANDS)
+    + ". Ctrl+L new session, Ctrl+D diagnostics, Esc stop/clear."
 )
 
 
@@ -159,6 +179,7 @@ def split_blocks(text: str) -> list[dict[str, Any]]:
 __all__ = [
     "COMMAND_RE",
     "FENCE_RE",
+    "COMMANDS",
     "HELP_TEXT",
     "IMAGE_RE",
     "KV_LINE_RE",

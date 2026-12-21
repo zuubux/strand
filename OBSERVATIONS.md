@@ -9,7 +9,6 @@ Lifecycle layout: the **Open Index** lists every non-resolved item; **Section 1*
 | ID | Title | Status | Area |
 |----|-------|--------|------|
 | `OBS-UI-019` | Tiered Session History & Graph-Distilled Continuity Recall | Open (design planned) | `ui/bridge.py`, `main.qml`, `proxy.py`, `db.py` |
-| `OBS-UI-020` | Slash-Command Autocomplete Popover (`/`) | Open (design planned) | `main.qml` (`inputDock`) |
 | `OBS-UI-021` | Stale-Session Cue & Discoverable "New Chat" Action | Open (idea) | `main.qml`, `ui/bridge.py` |
 | `OBS-POL-005` | Dynamic Persona Refinement & Long-Term Compaction (Phase 2) | In progress (Phase 1 done) | `compactor.py`, `distill.py`, `proxy.py` |
 | `OBS-TEST-023` | Test-Harness Profiling: Fixed-Deadline QML Polls & Unowned Qt Teardown | In progress (Steps 1-4 and 6 applied; Finding 2 exit-timer message parked as Qt shutdown noise after bounded bisect; Finding 4 low priority) | `tests/test_ui.py`, `tests/test_tray.py`, `tests/conftest.py`, `ui/bridge.py` |
@@ -21,26 +20,17 @@ Lifecycle layout: the **Open Index** lists every non-resolved item; **Section 1*
 ### `OBS-UI-019`: Tiered Session History & Graph-Distilled Continuity Recall
 - **Status:** Open (design planned)
 - **Component:** `src/strand/ui/bridge.py`, `src/strand/ui/qml/main.qml`, `src/strand/proxy.py`, `src/strand/db.py`
-- **Related:** `OBS-UI-021` (staleness cue, New Chat button), `OBS-UI-020` (`/new` discoverability)
+- **Related:** `OBS-UI-021` (staleness cue, New Chat button), `OBS-UI-020` (resolved: slash-command popover, §2.7)
 - **Symptom:** Typing `/new` (or `Ctrl+L`) discards the active UI transcript with no way to browse or switch back to concurrent workstreams. Storing unbounded verbatim transcripts in `memory.db` would violate the core invariant that SQLite remains a lean cognitive graph rather than a raw chat log.
 - **Design Plan:**
   - **Tier 1 (Hot Local Ring Buffer):** Maintain a client-side, capped ring buffer of the last 15–20 active sessions under `~/.local/share/strand/ui_sessions/` (`0700`/`0600`). Private turns (`/private on`) are never persisted to disk, and sessions aging past the cap are unlinked automatically so `memory.db` never stores raw message blobs.
   - **Tier 2 (Cold Graph Summary Card):** For aged sessions whose local transcript has rotated out (or older threads queried from `memory.db`'s `episodes` table), opening the session in the history drawer restores the thread window pinned with a **Distilled Continuity Card** at the top, synthesizing the episode narrative alongside interactive chips for the entities and edges touched during that session.
   - **Drawer UI:** Add a collapsible left session drawer in `main.qml` displaying recent and archived threads by date, derived title, and touched entities, rebinding `X-Session-Id` on selection.
 
-### `OBS-UI-020`: Slash-Command Autocomplete Popover (`/`)
-- **Status:** Open (design planned)
-- **Component:** `src/strand/ui/qml/main.qml` (`inputDock`, `messageInput`)
-- **Related:** `OBS-UI-021`, `OBS-UI-019`
-- **Symptom:** Operators have to invoke `/help` or rely on memory to recall available client slash commands (`/new`, `/model`, `/private`, and others) and their argument syntax. Note: `/onboard` was removed by `OBS-ONB-009`; the registered command table is the source of truth.
-- **Design Plan:**
-  - When `messageInput.text` starts with `/` (prior to whitespace), float a compact, keyboard-navigable popover directly above `inputDock`.
-  - Populate the list from the registered client command table with live prefix filtering as the user types, single-line syntax/description hints, and `Up`/`Down` + `Tab`/`Enter` selection to complete or execute the command.
-
 ### `OBS-UI-021`: Stale-Session Cue & Discoverable "New Chat" Action
 - **Status:** Open (idea)
-- **Refs:** Relates to `OBS-UI-019` (session history) and `OBS-UI-020` (`/new` discoverability)
-- **Symptom:** Restoring the last conversation after multi-day idle is convenient, but offers no staleness cue; starting a fresh thread currently requires knowing `/new` or `Ctrl+L`.
+- **Refs:** Relates to `OBS-UI-019` (session history) and `OBS-UI-020` (resolved: slash-command popover, §2.7)
+- **Symptom:** Restoring the last conversation after multi-day idle is convenient, but offers no staleness cue; starting a fresh thread currently requires typing `/new` (now discoverable via the slash-command popover, `OBS-UI-020`) or pressing `Ctrl+L`.
 - **Idea:** Keep last-session restore, add a subtle age/staleness indicator after idle thresholds, and add a restrained "New conversation" button in the chrome.
 
 ### `OBS-POL-005`: Dynamic Persona Refinement & Long-Term Compaction (Phase 2)
@@ -384,6 +374,11 @@ Entries are compact: component, fix, tests. Grouped by area; all entries are **R
 - **Tests:** `tests/test_proxy_tools.py` (`test_loop_guard_*`, `test_guard_empty_final_answer_streams_fallback_sse`)
 
 ### 2.7 Desktop UI
+
+### `OBS-UI-020`: Slash-Command Registry & Autocomplete Popover
+- **Component:** `src/strand/ui/markdown.py` (`COMMANDS`, `HELP_TEXT`), `src/strand/ui/bridge.py` (`runCommand`, `_command_handlers`, read-only `commands` property), `src/strand/ui/qml/main.qml` (`commandPopover`)
+- **Fix:** One `COMMANDS` registry (`name`, `syntax`, `summary`, `takesArg`; `/new`, `/private`, `/model`, `/remember`, `/help`; `/onboard` stays removed per `OBS-ONB-009`) drives `HELP_TEXT`, `Bridge.runCommand` dispatch and the QML popover. While `messageInput` starts with `/` and has no whitespace, a prefix-filtered popover floats above `inputDock`: `Up`/`Down` select (wrapping), `Tab` completes, `Enter` runs zero-arg commands or inserts `/cmd ` for argument commands, `Esc` or no match dismisses. Related: `OBS-UI-019`, `OBS-UI-021`.
+- **Tests:** `tests/test_ui.py::test_command_registry_drives_help_and_dispatch`, `::test_qml_command_popover_filter_and_selection`.
 
 ### `BUG-UI-001`: Input Dock Premature Wrap & Row-Height Jitter
 - **Component:** `src/strand/ui/qml/main.qml`

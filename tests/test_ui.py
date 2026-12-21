@@ -2940,3 +2940,78 @@ def test_qml_telemetry_tab_selection(qapp, home):
     QMetaObject.invokeMethod(win, "toggleTelemetry")  # closed: opens straight on Telemetry
     assert win.property("settingsOpen") is True and win.property("settingsTab") == 2
     b.shutdown()
+
+
+# ---- slash-command registry & autocomplete popover (OBS-UI-020) ------------------------------
+def test_command_registry_drives_help_and_dispatch(qapp):
+    from strand.ui.bridge import COMMANDS, HELP_TEXT
+
+    b = make_bridge(lambda r: httpx.Response(200, content=sse("ok")))
+    entries = b.property("commands")
+    assert [e["name"] for e in entries] == [c["name"] for c in COMMANDS]
+    assert {"new", "private", "model", "help"} <= {e["name"] for e in entries}
+    assert "onboard" not in {e["name"] for e in entries}
+    for e in entries:
+        assert set(e) == {"name", "syntax", "summary", "takesArg"}
+        assert e["syntax"].startswith("/" + e["name"])
+        assert e["syntax"] in HELP_TEXT and e["summary"] in HELP_TEXT
+        assert not b.runCommand("/" + e["name"]).startswith("Unknown command")
+    assert set(b._command_handlers()) == {c["name"] for c in COMMANDS}
+    entries.clear()  # a copy: the registry itself is untouched
+    assert len(b.property("commands")) == len(COMMANDS)
+
+
+def test_qml_command_popover_filter_and_selection(qapp):
+    from PySide6.QtCore import Q_ARG, QMetaObject
+
+    requests = []
+    b = make_bridge(lambda r: requests.append(r) or httpx.Response(200, content=sse("ok")))
+    engine, win = _load_window(b)
+    input_item = win.findChild(object, "messageInput")
+    popover = win.findChild(object, "commandPopover")
+    assert input_item is not None and popover is not None
+
+    def names():
+        return [m["name"] for m in win.property("commandMatches").toVariant()]
+
+    assert not popover.property("visible")
+    input_item.setProperty("text", "/")
+    assert names() == [c["name"] for c in b.property("commands")] and popover.property("visible")
+    input_item.setProperty("text", "/M")
+    assert names() == ["model"]
+    input_item.setProperty("text", "/zzz")
+    assert names() == [] and not popover.property("visible")
+    input_item.setProperty("text", "/model x")  # whitespace: argument typing, no popover
+    assert names() == [] and not popover.property("visible")
+    input_item.setProperty("text", "hello /n")
+    assert names() == []
+
+    # Down moves the selection; Tab/Enter on an argument command inserts `/cmd `.
+    input_item.setProperty("text", "/")
+    assert win.property("commandIndex") == 0
+    QMetaObject.invokeMethod(win, "moveCommand", Q_ARG("QVariant", 1))
+    assert win.property("commandIndex") == 1
+    QMetaObject.invokeMethod(win, "moveCommand", Q_ARG("QVariant", -1))
+    QMetaObject.invokeMethod(win, "moveCommand", Q_ARG("QVariant", -1))
+    assert win.property("commandIndex") == len(names()) - 1  # wraps
+    input_item.setProperty("text", "/pri")
+    QMetaObject.invokeMethod(win, "acceptCommand", Q_ARG("QVariant", True))
+    assert input_item.property("text") == "/private "
+    assert not popover.property("visible")
+
+    # Enter on a zero-arg command executes immediately and never reaches the transport.
+    b.setPrivateMode(True)
+    input_item.setProperty("text", "/ne")
+    QMetaObject.invokeMethod(win, "acceptCommand", Q_ARG("QVariant", True))
+    assert input_item.property("text") == "" and requests == []
+
+    # Esc dismisses the popover first, keeping the typed text; typing re-arms it.
+    input_item.setProperty("text", "/he")
+    assert popover.property("visible")
+    QMetaObject.invokeMethod(win, "handleEscape")
+    assert not popover.property("visible") and input_item.property("text") == "/he"
+    input_item.setProperty("text", "/hel")
+    assert popover.property("visible")
+    QMetaObject.invokeMethod(win, "handleEscape")
+    QMetaObject.invokeMethod(win, "handleEscape")  # second Esc clears the input
+    assert input_item.property("text") == ""

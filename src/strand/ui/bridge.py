@@ -60,6 +60,7 @@ from strand.tools.workspace import (
 from strand.onboarding import seed_operator_anchor
 from strand.onboarding import operator_name as anchor_operator_name
 from strand.ui.markdown import (
+    COMMANDS,
     COMMAND_RE,
     FENCE_RE,
     HELP_TEXT,
@@ -115,6 +116,7 @@ from strand.ui.streams import (
 __all__ = [
     "Bridge",
     "CHARS_PER_TOKEN",
+    "COMMANDS",
     "COMMAND_RE",
     "DEFAULT_MODEL",
     "DROPIN_MARKER",
@@ -1732,26 +1734,47 @@ class Bridge(QObject):
             return ""
         name, arg = parsed
         self._remember(text.strip())
-        if name == "new":
-            self.newConversation()
-            return "Started a new session."
-        if name == "private":
-            value = arg.lower()
-            if value not in ("on", "off"):
-                state = "on" if self._private else "off"
-                return f"Private mode is {state}. Usage: /private on|off"
-            self.setPrivateMode(value == "on")
-            return f"Private context {'enabled' if self._private else 'disabled'}."
-        if name == "model":
-            if not arg:
-                return f"Model: {self._model}. Usage: /model <name>"
-            self.setModel(arg)
-            return f"Model set to {self._model}."
-        if name == "remember":  # dispatched to the Splices bridge by main.qml (rememberText)
-            return f"Anchoring note: {arg[:80]}" if arg else "Usage: /remember <note>"
-        if name == "help":
-            return HELP_TEXT
-        return f"Unknown command /{name}. {HELP_TEXT}"
+        handler = self._command_handlers().get(name)
+        if handler is None:
+            return f"Unknown command /{name}. {HELP_TEXT}"
+        return handler(arg)
+
+    def _command_handlers(self) -> dict[str, Callable[[str], str]]:
+        """Handlers keyed by `COMMANDS` name; a registered command needs exactly one entry here."""
+        return {
+            "new": self._cmd_new,
+            "private": self._cmd_private,
+            "model": self._cmd_model,
+            "remember": self._cmd_remember,
+            "help": lambda _arg: HELP_TEXT,
+        }
+
+    def _cmd_new(self, _arg: str) -> str:
+        self.newConversation()
+        return "Started a new session."
+
+    def _cmd_private(self, arg: str) -> str:
+        value = arg.lower()
+        if value not in ("on", "off"):
+            state = "on" if self._private else "off"
+            return f"Private mode is {state}. Usage: /private on|off"
+        self.setPrivateMode(value == "on")
+        return f"Private context {'enabled' if self._private else 'disabled'}."
+
+    def _cmd_model(self, arg: str) -> str:
+        if not arg:
+            return f"Model: {self._model}. Usage: /model <name>"
+        self.setModel(arg)
+        return f"Model set to {self._model}."
+
+    def _cmd_remember(self, arg: str) -> str:
+        # The note itself is dispatched to the Splices bridge by main.qml (rememberText).
+        return f"Anchoring note: {arg[:80]}" if arg else "Usage: /remember <note>"
+
+    @Property(list, constant=True)
+    def commands(self) -> list[dict[str, Any]]:
+        """Read-only registry entries (`name`, `syntax`, `summary`, `takesArg`) for the popover."""
+        return [dict(c) for c in COMMANDS]
 
     @Slot(str, result=str)
     def rememberText(self, text: str) -> str:

@@ -21,6 +21,18 @@ def frozen_host_clock(monkeypatch):
     monkeypatch.setattr("strand.resolver.datetime", _FrozenDatetime)
 
 
+@pytest.fixture(autouse=True)
+def isolated_home(monkeypatch, tmp_path_factory):
+    """Point `HOME`/`XDG_CONFIG_HOME` at an empty temp dir so operator settings never leak in.
+
+    e.g. `ui_theme: "daylight"` in `~/.config/strand/config.json` must not affect UI tests.
+    Tests that need their own home still override it with `monkeypatch.setenv`.
+    """
+    home = tmp_path_factory.mktemp("home")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(home / ".config"))
+
+
 @pytest.fixture(scope="session")
 def qapp():
     """One process-wide `QApplication` shared by every Qt test module (OBS-TEST-023).

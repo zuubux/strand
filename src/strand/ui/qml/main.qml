@@ -75,6 +75,23 @@ ApplicationWindow {
     property bool wizardBusy: false
     // True while Up/Down is stepping through previously sent prompts.
     property bool browsingHistory: false
+    // Slash-command autocomplete (OBS-UI-020): entries come from `bridge.commands`.
+    property bool commandsDismissed: false
+    property int commandIndex: 0
+    readonly property var commandMatches: {
+        var t = input.text
+        if (!bridge || t.charAt(0) !== "/" || /\s/.test(t))
+            return []
+        var prefix = t.toLowerCase()
+        var all = bridge.commands
+        var out = []
+        for (var i = 0; i < all.length; i++) {
+            if (all[i].syntax.split(" ")[0].toLowerCase().indexOf(prefix) === 0)
+                out.push(all[i])
+        }
+        return out
+    }
+    readonly property bool commandPopupOpen: !commandsDismissed && commandMatches.length > 0
 
     ListModel { id: transcript }
 
@@ -376,11 +393,39 @@ ApplicationWindow {
             closeSettings()
             return
         }
+        if (commandPopupOpen) {
+            commandsDismissed = true
+            return
+        }
         if (bridge.busy)
             bridge.abort()
         else
             input.text = ""
         browsingHistory = false
+    }
+
+    // Tab / Enter on the highlighted command: zero-arg commands run on Enter, others get `/cmd `.
+    function acceptCommand(execute) {
+        if (!commandPopupOpen)
+            return false
+        var entry = commandMatches[Math.min(commandIndex, commandMatches.length - 1)]
+        if (!entry.takesArg && execute) {
+            input.text = "/" + entry.name
+            send()
+        } else {
+            input.text = "/" + entry.name + (entry.takesArg ? " " : "")
+            input.cursorPosition = input.length
+            input.forceActiveFocus()
+        }
+        return true
+    }
+
+    function moveCommand(delta) {
+        if (!commandPopupOpen)
+            return false
+        var n = commandMatches.length
+        commandIndex = (commandIndex + delta + n) % n
+        return true
     }
 
     function historyStep(older) {
@@ -1260,11 +1305,24 @@ ApplicationWindow {
                         enabled: bridge ? (bridge.isConfigured && !bridge.busy) : false
                         focus: false
                         activeFocusOnTab: bridge ? bridge.isConfigured : false
-                        onTextChanged: if (text.length === 0) root.browsingHistory = false
+                        onTextChanged: {
+                            if (text.length === 0) root.browsingHistory = false
+                            root.commandsDismissed = false
+                            root.commandIndex = 0
+                        }
                         background: null
 
                         Keys.onPressed: function(event) {
                             if (event.matches(StandardKey.Paste) && root.pasteImage()) {
+                                event.accepted = true
+                            } else if (event.key === Qt.Key_Up && root.moveCommand(-1)) {
+                                event.accepted = true
+                            } else if (event.key === Qt.Key_Down && root.moveCommand(1)) {
+                                event.accepted = true
+                            } else if (event.key === Qt.Key_Tab && root.acceptCommand(false)) {
+                                event.accepted = true
+                            } else if ((event.key === Qt.Key_Return || event.key === Qt.Key_Enter)
+                                    && !(event.modifiers & Qt.ShiftModifier) && root.acceptCommand(true)) {
                                 event.accepted = true
                             } else if (event.key === Qt.Key_Up && root.historyStep(true)) {
                                 event.accepted = true
@@ -1328,6 +1386,66 @@ ApplicationWindow {
                     visible: opacity > 0
                     opacity: input.text.length === 0 ? 1 : 0
                     Behavior on opacity { NumberAnimation { duration: 120 } }
+                }
+            }
+
+            // Slash-command autocomplete: floats above the dock, never resizes it.
+            Rectangle {
+                id: commandPopover
+                objectName: "commandPopover"
+                anchors.left: dock.left
+                anchors.bottom: dock.top
+                anchors.bottomMargin: 6
+                width: dock.width
+                height: commandColumn.implicitHeight + 8
+                radius: 10
+                z: 20
+                visible: root.commandPopupOpen
+                color: Theme.dockSurface
+                border.width: 1
+                border.color: Theme.dockBorder
+                Column {
+                    id: commandColumn
+                    anchors.fill: parent
+                    anchors.margins: 4
+                    Repeater {
+                        model: root.commandMatches
+                        delegate: Rectangle {
+                            objectName: "commandRow"
+                            width: commandColumn.width
+                            height: 26
+                            radius: 6
+                            color: index === root.commandIndex ? Theme.controlHover : "transparent"
+                            Label {
+                                id: syntaxLabel
+                                anchors.left: parent.left
+                                anchors.leftMargin: 8
+                                anchors.verticalCenter: parent.verticalCenter
+                                text: modelData.syntax
+                                color: index === root.commandIndex ? Theme.brandAccent : root.textColor
+                                font.family: Theme.monoFontFamily
+                                font.pixelSize: 12
+                            }
+                            Label {
+                                anchors.left: syntaxLabel.right
+                                anchors.leftMargin: 12
+                                anchors.right: parent.right
+                                anchors.rightMargin: 8
+                                anchors.verticalCenter: parent.verticalCenter
+                                text: modelData.summary
+                                color: Theme.textFaint
+                                elide: Text.ElideRight
+                                font.pixelSize: 11
+                            }
+                            MouseArea {
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                cursorShape: Qt.PointingHandCursor
+                                onEntered: root.commandIndex = index
+                                onClicked: root.acceptCommand(true)
+                            }
+                        }
+                    }
                 }
             }
 
