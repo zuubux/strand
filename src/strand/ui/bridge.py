@@ -75,6 +75,7 @@ from strand.ui.markdown import (
     split_blocks,
     split_markdown,
 )
+from strand.ui import sessions as session_history
 from strand.ui.models import (
     LIGHTWEIGHT_KEYWORDS,
     NON_CHAT_MODEL_RE,
@@ -213,6 +214,8 @@ class Bridge(QObject):
     diagnosticsChanged = Signal()
     streamAborted = Signal()
     conversationReset = Signal()
+    sessionsChanged = Signal()
+    sessionRestored = Signal(str)
     extractorStatusChanged = Signal(bool, str)
     groundingChanged = Signal()
     mutationsRecorded = Signal(str)
@@ -320,6 +323,9 @@ class Bridge(QObject):
         self._reverted: list[str] = []
         self._workers: dict[threading.Thread, tuple[asyncio.AbstractEventLoop, asyncio.Task[None]]] = {}
         self._staged: set[Path] = set()  # ephemeral copies this Bridge made in .strand_staging/
+        self._session_store = session_history.SessionStore()  # Tier 1 hot ring buffer (OBS-UI-019)
+        self._hot_sessions: list[dict[str, Any]] = []
+        self._older_sessions: list[dict[str, Any]] = []
 
     @Property(list, notify=activeStanceNodesChanged)
     def activeStanceNodes(self) -> list[dict[str, str]]:
@@ -936,7 +942,8 @@ class Bridge(QObject):
         if aborted:
             if current:
                 if parts:
-                    self._history.append({"role": "assistant", "content": "".join(parts)})
+                    self._history.append(self._assistant_entry("".join(parts)))
+                    self._persist_session()
                 elif self._history and self._history[-1]["role"] == "user":
                     self._history.pop()
             self._deliver_end(gen, paced, self.streamAborted, immediate=True)
@@ -947,7 +954,8 @@ class Bridge(QObject):
             self._deliver_end(gen, paced, self.errorOccurred, error, immediate=True)
             return
         if current:
-            self._history.append({"role": "assistant", "content": "".join(parts)})
+            self._history.append(self._assistant_entry("".join(parts)))
+            self._persist_session()
             self.diagnosticsChanged.emit()  # ledger_turns now includes this turn
         self._deliver_end(gen, paced, self.streamFinished)
 
@@ -1234,6 +1242,8 @@ class Bridge(QObject):
                 self._abort_requested = False
                 self._set_busy(True)
         entry: dict[str, Any] = {"role": "user", "content": text}
+        if self._private:
+            entry["private"] = True  # never written to the Tier 1 ring buffer
         if attachments:
             entry["attachments"] = attachments
         self._history.append(entry)
@@ -1689,6 +1699,10 @@ class Bridge(QObject):
     @Slot()
     def newConversation(self) -> None:
         """Drop history, abort any running turn and start a fresh session id immediately."""
+        self._reset_conversation(f"ui-{uuid.uuid4().hex[:12]}")
+        self.conversationReset.emit()
+
+    def _reset_conversation(self, session_id: str) -> None:
         self._generation += 1
         if self._busy:
             self.abort()
@@ -1698,10 +1712,67 @@ class Bridge(QObject):
         self._history.clear()
         self._turn = {}
         self._last_grounding = "None yet"
-        self._session_id = f"ui-{uuid.uuid4().hex[:12]}"
+        self._session_id = session_id
         self.sessionChanged.emit()
         self.diagnosticsChanged.emit()
-        self.conversationReset.emit()
+
+    # -- tiered session history (OBS-UI-019; logic in `ui/sessions.py`) -------------------
+    def _assistant_entry(self, content: str) -> dict[str, Any]:
+        entry: dict[str, Any] = {"role": "assistant", "content": content}
+        if self._private or (self._history and self._history[-1].get("private")):
+            entry["private"] = True  # a reply inherits the privacy of the turn it answers
+        return entry
+
+    def _persist_session(self) -> None:
+        """Write the non-private turns of the active session to the hot ring buffer (never raises)."""
+        try:
+            msgs = session_history.visible_messages(self._history)
+            if self._session_store.save(self._session_id, msgs):
+                self.sessionsChanged.emit()
+        except OSError:
+            pass
+
+    @Property(list, notify=sessionsChanged)
+    def hotSessions(self) -> list[dict[str, Any]]:
+        return [dict(s) for s in self._hot_sessions]
+
+    @Property(list, notify=sessionsChanged)
+    def olderSessions(self) -> list[dict[str, Any]]:
+        return [dict(s) for s in self._older_sessions]
+
+    @Slot()
+    def refreshSessions(self) -> None:
+        """Reload the drawer's hot list (disk) and the Older Episodes list (read-only memory.db)."""
+        self._hot_sessions = self._session_store.list()
+        known = {s["sessionId"] for s in self._hot_sessions} | {self._session_id}
+        self._older_sessions = session_history.read_older_episodes(self._config.db_path, exclude=known)
+        self.sessionsChanged.emit()
+
+    @Slot(str, str, result=bool)
+    def openSession(self, session_id: str, tier: str) -> bool:
+        """Switch to a hot transcript or a cold (graph) session and rebind `X-Session-Id` to it.
+
+        A cold session opens empty beneath a pinned Distilled Continuity Card; follow-up turns
+        continue under the same session id. Emits `sessionRestored` with a JSON payload.
+        """
+        session_id = session_id.strip()
+        if not session_history.is_valid_session_id(session_id):
+            return False
+        card: dict[str, Any] = {}
+        if tier == "cold":
+            card = session_history.read_continuity_card(self._config.db_path, session_id)
+            if not card:
+                return False
+            messages: list[dict[str, str]] = []
+        else:
+            loaded = self._session_store.load(session_id)
+            if loaded is None:
+                return False
+            messages = loaded
+        self._reset_conversation(session_id)
+        self._history.extend(messages)
+        self.sessionRestored.emit(json.dumps({"sessionId": session_id, "messages": messages, "card": card}))
+        return True
 
     @Slot()
     def resetSession(self) -> None:

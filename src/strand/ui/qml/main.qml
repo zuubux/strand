@@ -95,6 +95,32 @@ ApplicationWindow {
 
     ListModel { id: transcript }
 
+    // Tiered session history (OBS-UI-019): drawer state and the pinned Distilled Continuity Card.
+    property bool sessionsOpen: false
+    property bool olderOpen: false
+    property var continuityCard: null
+
+    function toggleSessions() {
+        sessionsOpen = !sessionsOpen
+        if (sessionsOpen && bridge)
+            bridge.refreshSessions()
+    }
+
+    function openSession(sessionId, tier) {
+        if (bridge && bridge.openSession(sessionId, tier))
+            input.forceActiveFocus()
+    }
+
+    function restoreSession(payload) {
+        var data = JSON.parse(payload)
+        transcript.clear()
+        for (var i = 0; i < data.messages.length; i++)
+            transcript.append({ role: data.messages[i].role, body: data.messages[i].content, pending: false, trail: "", mutations: "", attachments: "" })
+        continuityCard = data.card && data.card.sessionId ? data.card : null
+        if (bridge)
+            bridge.refreshSessions()
+    }
+
     function note(message) {
         transcript.append({ role: "note", body: message, pending: false, trail: "", mutations: "", attachments: "" })
     }
@@ -147,6 +173,7 @@ ApplicationWindow {
     function newSession() {
         // The bridge aborts a running turn, rotates session_id and emits conversationReset.
         bridge.newConversation()
+        root.continuityCard = null
         input.text = ""
         input.forceActiveFocus()
     }
@@ -545,7 +572,6 @@ ApplicationWindow {
             if (last >= 0 && transcript.get(last).pending)
                 transcript.setProperty(last, "body", transcript.get(last).body + token)
         }
-        function onStreamFinished() { root.finishPending("") }
         function onErrorOccurred(message) {
             var last = transcript.count - 1
             var partial = last >= 0 ? transcript.get(last).body : ""
@@ -561,7 +587,9 @@ ApplicationWindow {
             if (last >= 0 && transcript.get(last).role === "assistant")
                 transcript.setProperty(last, "mutations", payload)
         }
-        function onConversationReset() { transcript.clear() }
+        function onConversationReset() { transcript.clear(); root.continuityCard = null }
+        function onSessionRestored(payload) { root.restoreSession(payload) }
+        function onStreamFinished() { root.finishPending(""); if (root.sessionsOpen) bridge.refreshSessions() }
         function onBusyChanged() { if (bridge && !bridge.busy) input.forceActiveFocus() }
     }
 
@@ -725,6 +753,7 @@ ApplicationWindow {
     }
 
     Shortcut { sequence: "Ctrl+L"; context: Qt.WindowShortcut; onActivated: root.newSession() }
+    Shortcut { sequence: "Ctrl+H"; context: Qt.WindowShortcut; onActivated: root.toggleSessions() }
     Shortcut { sequence: "Ctrl+D"; context: Qt.WindowShortcut; onActivated: root.toggleTelemetry() }
     Shortcut { sequence: "Tab"; enabled: bridge ? bridge.busy : false; context: Qt.WindowShortcut; onActivated: root.flushStream() }
     Shortcut { sequence: "Escape"; context: Qt.WindowShortcut; onActivated: root.handleEscape() }
@@ -733,6 +762,17 @@ ApplicationWindow {
         anchors.fill: parent
         anchors.margins: 1
         spacing: 0
+
+    SessionDrawer {
+        id: sessionDrawer
+        open: root.sessionsOpen
+        olderOpen: root.olderOpen
+        hot: bridge ? bridge.hotSessions : []
+        older: bridge ? bridge.olderSessions : []
+        onNewChatRequested: root.newSession()
+        onSessionChosen: function(sessionId, tier) { root.openSession(sessionId, tier) }
+        onOlderToggled: root.olderOpen = !root.olderOpen
+    }
 
     ColumnLayout {
         Layout.fillWidth: true
@@ -749,6 +789,22 @@ ApplicationWindow {
                 anchors.leftMargin: 16
                 anchors.verticalCenter: parent.verticalCenter
                 spacing: 9
+                Label {
+                    id: drawerToggle
+                    objectName: "drawerToggle"
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: "\u2630"
+                    color: root.sessionsOpen ? Theme.brandAccent : root.dim
+                    font.pixelSize: 15
+                    signal clicked()
+                    onClicked: root.toggleSessions()
+                    MouseArea {
+                        anchors.fill: parent
+                        anchors.margins: -6
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: drawerToggle.clicked()
+                    }
+                }
                 ConduitGlyph {
                     id: brandDot
                     objectName: "brandDot"
@@ -764,6 +820,30 @@ ApplicationWindow {
                     font.weight: Font.DemiBold
                     font.letterSpacing: 2.4
                 }
+            }
+
+            Label {
+                id: newChatButton
+                objectName: "newChatButton"
+                anchors.right: lockButton.left
+                anchors.rightMargin: 12
+                anchors.verticalCenter: parent.verticalCenter
+                text: "+ New chat"
+                color: newChatMouse.containsMouse ? Theme.textPrimary : root.dim
+                font.pixelSize: 11
+                font.weight: Font.Medium
+                signal clicked()
+                onClicked: root.newSession()
+                MouseArea {
+                    id: newChatMouse
+                    anchors.fill: parent
+                    anchors.margins: -6
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: newChatButton.clicked()
+                }
+                ToolTip.visible: newChatMouse.containsMouse
+                ToolTip.text: "New chat (Ctrl+L or /new)"
             }
 
             Item {
@@ -883,6 +963,20 @@ ApplicationWindow {
             boundsBehavior: Flickable.StopAtBounds
             ScrollBar.vertical: ScrollBar { }
 
+            // Tier 2: Distilled Continuity Card pinned above the thread (OBS-UI-019).
+            header: Item {
+                width: list.width
+                height: root.continuityCard ? continuity.height + 16 : 0
+                visible: root.continuityCard !== null
+                ContinuityCard {
+                    id: continuity
+                    x: 16
+                    width: parent.width - 32
+                    info: root.continuityCard
+                    onChipClicked: function(text) { input.text = (input.text.length > 0 ? input.text + " " : "") + text; input.forceActiveFocus() }
+                }
+            }
+
             // Follow the stream unless the user scrolled away from the bottom.
             property bool follow: true
             onMovementEnded: follow = atYEnd
@@ -891,7 +985,7 @@ ApplicationWindow {
 
             Label {
                 anchors.centerIn: parent
-                visible: transcript.count === 0 && !root.welcomeActive && !welcomeCard.visible
+                visible: transcript.count === 0 && !root.continuityCard && !root.welcomeActive && !welcomeCard.visible
                 text: "Ask Strand anything"
                 color: root.dim
                 font.pixelSize: 15
