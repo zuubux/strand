@@ -8,30 +8,12 @@ Lifecycle layout: the **Open Index** lists every non-resolved item; **Section 1*
 
 | ID | Title | Status | Area |
 |----|-------|--------|------|
-| `OBS-UI-019` | Tiered Session History & Graph-Distilled Continuity Recall | Open (design planned) | `ui/bridge.py`, `main.qml`, `proxy.py`, `db.py` |
-| `OBS-UI-021` | Stale-Session Cue & Discoverable "New Chat" Action | Open (idea) | `main.qml`, `ui/bridge.py` |
 | `OBS-POL-005` | Dynamic Persona Refinement & Long-Term Compaction (Phase 2) | In progress (Phase 1 done) | `compactor.py`, `distill.py`, `proxy.py` |
 | `OBS-TEST-023` | Test-Harness Profiling: Fixed-Deadline QML Polls & Unowned Qt Teardown | In progress (Steps 1-4 and 6 applied; Finding 2 exit-timer message parked as Qt shutdown noise after bounded bisect; Finding 4 low priority) | `tests/test_ui.py`, `tests/test_tray.py`, `tests/conftest.py`, `ui/bridge.py` |
 
 ---
 
 ## 1. Open & In-Progress
-
-### `OBS-UI-019`: Tiered Session History & Graph-Distilled Continuity Recall
-- **Status:** Open (design planned)
-- **Component:** `src/strand/ui/bridge.py`, `src/strand/ui/qml/main.qml`, `src/strand/proxy.py`, `src/strand/db.py`
-- **Related:** `OBS-UI-021` (staleness cue, New Chat button), `OBS-UI-020` (resolved: slash-command popover, §2.7)
-- **Symptom:** Typing `/new` (or `Ctrl+L`) discards the active UI transcript with no way to browse or switch back to concurrent workstreams. Storing unbounded verbatim transcripts in `memory.db` would violate the core invariant that SQLite remains a lean cognitive graph rather than a raw chat log.
-- **Design Plan:**
-  - **Tier 1 (Hot Local Ring Buffer):** Maintain a client-side, capped ring buffer of the last 15–20 active sessions under `~/.local/share/strand/ui_sessions/` (`0700`/`0600`). Private turns (`/private on`) are never persisted to disk, and sessions aging past the cap are unlinked automatically so `memory.db` never stores raw message blobs.
-  - **Tier 2 (Cold Graph Summary Card):** For aged sessions whose local transcript has rotated out (or older threads queried from `memory.db`'s `episodes` table), opening the session in the history drawer restores the thread window pinned with a **Distilled Continuity Card** at the top, synthesizing the episode narrative alongside interactive chips for the entities and edges touched during that session.
-  - **Drawer UI:** Add a collapsible left session drawer in `main.qml` displaying recent and archived threads by date, derived title, and touched entities, rebinding `X-Session-Id` on selection.
-
-### `OBS-UI-021`: Stale-Session Cue & Discoverable "New Chat" Action
-- **Status:** Open (idea)
-- **Refs:** Relates to `OBS-UI-019` (session history) and `OBS-UI-020` (resolved: slash-command popover, §2.7)
-- **Symptom:** Restoring the last conversation after multi-day idle is convenient, but offers no staleness cue; starting a fresh thread currently requires typing `/new` (now discoverable via the slash-command popover, `OBS-UI-020`) or pressing `Ctrl+L`.
-- **Idea:** Keep last-session restore, add a subtle age/staleness indicator after idle thresholds, and add a restrained "New conversation" button in the chrome.
 
 ### `OBS-POL-005`: Dynamic Persona Refinement & Long-Term Compaction (Phase 2)
 - **Status:** In progress. Phase 1 complete (bedrock anchor, dynamic graph precedence, critique deprecation with permanence markers; see `OBS-POL-010`, `OBS-POL-011`, `OBS-POL-013`). Phase 2 open.
@@ -374,6 +356,11 @@ Entries are compact: component, fix, tests. Grouped by area; all entries are **R
 - **Tests:** `tests/test_proxy_tools.py` (`test_loop_guard_*`, `test_guard_empty_final_answer_streams_fallback_sse`)
 
 ### 2.7 Desktop UI
+
+### `OBS-UI-019`: Tiered Session History & Graph-Distilled Continuity Recall (folds `OBS-UI-021`)
+- **Component:** `src/strand/ui/sessions.py`, `src/strand/ui/bridge.py`, `src/strand/ui/qml/main.qml`, `SessionDrawer.qml`, `ContinuityCard.qml`.
+- **Fix:** Tier 1 ring buffer of the last 20 non-private sessions (`~/.local/share/strand/ui_sessions/`, `0700`/`0600`, evicted files unlinked, private turns and base64 never written). Tier 2 read-only recall from `episodes` (fail-closed privacy) pins a Distilled Continuity Card (narrative + entity/edge chips) and rebinds `X-Session-Id`. Collapsible left drawer (`Ctrl+H`) with Older Episodes expander, date/title and a stale-age cue after 24 h; restrained **New chat** button in header and drawer, same path as `/new` and `Ctrl+L` (this retires `OBS-UI-021`; the discoverability gap was first closed for slash commands by `OBS-UI-020`). No DDL, no kernel change.
+- **Tests:** `tests/test_ui.py::test_session_ring_buffer_evicts_oldest_and_secures_modes`, `::test_session_store_strips_base64_and_private_turns`, `::test_bridge_persists_public_turns_but_never_private_ones`, `::test_hot_session_reopen_rebinds_session_id_and_history`, `::test_cold_session_opens_with_continuity_card_and_continues`, `::test_memory_db_gets_no_ui_session_blobs`, `::test_qml_session_drawer_new_chat_and_continuity_card`.
 
 ### `OBS-UI-020`: Slash-Command Registry & Autocomplete Popover
 - **Component:** `src/strand/ui/markdown.py` (`COMMANDS`, `HELP_TEXT`), `src/strand/ui/bridge.py` (`runCommand`, `_command_handlers`, read-only `commands` property), `src/strand/ui/qml/main.qml` (`commandPopover`)

@@ -3015,3 +3015,171 @@ def test_qml_command_popover_filter_and_selection(qapp):
     QMetaObject.invokeMethod(win, "handleEscape")
     QMetaObject.invokeMethod(win, "handleEscape")  # second Esc clears the input
     assert input_item.property("text") == ""
+
+
+# -- OBS-UI-019: tiered session history, continuity recall and New chat chrome ---------------------
+
+
+def _send_and_wait(b, text):
+    b.sendMessage(text)
+    assert _wait(lambda: not b.busy and b.buffered == 0 and b.history and b.history[-1]["role"] == "assistant")
+    QCoreApplication.processEvents()
+
+
+def test_session_ring_buffer_evicts_oldest_and_secures_modes(tmp_path):
+    from strand.ui.sessions import SessionStore
+
+    store = SessionStore(tmp_path / "data" / "strand" / "ui_sessions", cap=3)
+    for i in range(5):
+        assert store.save(f"ui-s{i}", [{"role": "user", "content": f"topic {i}"}], now=1000.0 + i)
+    names = sorted(p.stem for p in store.root.glob("*.json"))
+    assert names == ["ui-s2", "ui-s3", "ui-s4"]  # ui-s0/ui-s1 unlinked automatically
+    assert [r["sessionId"] for r in store.list(now=2000.0)] == ["ui-s4", "ui-s3", "ui-s2"]
+    assert stat.S_IMODE(store.root.stat().st_mode) == 0o700
+    assert all(stat.S_IMODE(p.stat().st_mode) == 0o600 for p in store.root.glob("*.json"))
+    assert store.load("ui-s4") == [{"role": "user", "content": "topic 4"}]
+    assert store.load("../escape") is None and not store.save("../escape", [{"role": "user", "content": "x"}])
+
+
+def test_session_store_strips_base64_and_private_turns():
+    from strand.ui.sessions import visible_messages
+
+    blob = "data:image/png;base64," + "A" * 200
+    history = [
+        {"role": "user", "content": f"look {blob}"},
+        {"role": "assistant", "content": "seen"},
+        {"role": "user", "content": "secret", "private": True},
+        {"role": "assistant", "content": "hidden", "private": True},
+    ]
+    out = visible_messages(history)
+    assert out == [{"role": "user", "content": "look [image omitted]"}, {"role": "assistant", "content": "seen"}]
+
+
+def test_bridge_persists_public_turns_but_never_private_ones(qapp):
+    b = make_bridge(lambda r: httpx.Response(200, content=sse("ok")))
+    _send_and_wait(b, "public question")
+    sid = b.sessionId
+    path = b._session_store.root / f"{sid}.json"
+    assert path.is_file() and stat.S_IMODE(path.stat().st_mode) == 0o600
+    b.runCommand("/private on")
+    _send_and_wait(b, "classified question")
+    saved = json.loads(path.read_text())
+    contents = [m["content"] for m in saved["messages"]]
+    assert contents == ["public question", "ok"]
+    assert "classified" not in path.read_text()
+    # A session that only ever held private turns leaves no file at all.
+    b.newConversation()
+    _send_and_wait(b, "only private")
+    assert not (b._session_store.root / f"{b.sessionId}.json").exists()
+    b.refreshSessions()
+    assert [s["sessionId"] for s in b.hotSessions] == [sid]
+
+
+def test_hot_session_reopen_rebinds_session_id_and_history(qapp):
+    seen = []
+    b = make_bridge(lambda r: seen.append(r) or httpx.Response(200, content=sse("ok")))
+    _send_and_wait(b, "alpha thread")
+    first = b.sessionId
+    b.newConversation()
+    assert b.sessionId != first
+    restored = []
+    b.sessionRestored.connect(restored.append)
+    assert b.openSession(first, "hot") is True
+    assert b.sessionId == first and len(b.history) == 2
+    payload = json.loads(restored[0])
+    assert payload["card"] == {} and payload["messages"][0]["content"] == "alpha thread"
+    assert b.openSession("ui-missing", "hot") is False
+
+
+def _seed_graph(db_path):
+    from strand.db import DatabaseManager
+
+    async def go():
+        async with DatabaseManager(db_path) as db:
+            a = await db.upsert_entity("Atlas", "project", "Migration project")
+            c = await db.upsert_entity("Postgres", "system", "Database")
+            p = await db.upsert_entity("Vault", "private", "Hidden")
+            await db.upsert_edge(a, c, "runs_on")
+            await db.upsert_edge(a, p, "guards")
+            await db.record_episode("old-public", "Operator planned the Atlas migration onto Postgres.", [a, c])
+            await db.record_episode("old-public", "Atlas cutover rehearsed.", [a])
+            await db.record_episode("old-private", "Vault rotation discussed.", [a, p])
+            await db.record_episode("ui-hot", "Already hot.", [a])
+
+    asyncio.run(go())
+
+
+def test_cold_session_opens_with_continuity_card_and_continues(qapp, tmp_path):
+    db_path = tmp_path / "graph" / "memory.db"
+    _seed_graph(db_path)
+    seen = []
+    b = make_bridge(lambda r: seen.append(r) or httpx.Response(200, content=sse("ok")), config=Config(db_path=db_path))
+    b._session_store.save("ui-hot", [{"role": "user", "content": "hot"}])
+    b.refreshSessions()
+    older = {s["sessionId"]: s for s in b.olderSessions}
+    assert set(older) == {"old-public"}  # private-linked episode hidden, hot session not duplicated
+    assert older["old-public"]["tier"] == "cold" and older["old-public"]["episodes"] == 2
+    assert older["old-public"]["title"].startswith("Operator planned the Atlas")
+    assert older["old-public"]["date"] and "age" in older["old-public"]
+    restored = []
+    b.sessionRestored.connect(restored.append)
+    assert b.openSession("old-private", "cold") is False  # fail-closed: no card for private episodes
+    assert b.openSession("old-public", "cold") is True
+    card = json.loads(restored[0])["card"]
+    assert "Atlas migration" in card["narrative"] and card["episodes"] == 2
+    assert {e["name"] for e in card["entities"]} == {"Atlas", "Postgres"}  # private entity never a chip
+    assert [e["text"] for e in card["edges"]] == ["Atlas \u2014runs_on\u2192 Postgres"]
+    assert b.sessionId == "old-public" and b.history == []
+    _send_and_wait(b, "continue please")
+    assert seen[-1].headers["X-Session-Id"] == "old-public"
+    assert json.loads(seen[-1].content)["session_id"] == "old-public"
+
+
+def test_memory_db_gets_no_ui_session_blobs(qapp, tmp_path):
+    import sqlite3
+
+    db_path = tmp_path / "graph" / "memory.db"
+    _seed_graph(db_path)
+    def count():
+        conn = sqlite3.connect(db_path)
+        try:
+            return conn.execute("SELECT COUNT(*) FROM episodes").fetchone()[0]
+        finally:
+            conn.close()
+
+    before = count()
+    b = make_bridge(lambda r: httpx.Response(200, content=sse("ok")), config=Config(db_path=db_path))
+    _send_and_wait(b, "no blobs here")
+    b.refreshSessions()
+    b.openSession("old-public", "cold")
+    assert count() == before
+
+
+def test_qml_session_drawer_new_chat_and_continuity_card(qapp, tmp_path):
+    from PySide6.QtCore import QMetaObject
+
+    db_path = tmp_path / "graph" / "memory.db"
+    _seed_graph(db_path)
+    b = make_bridge(lambda r: httpx.Response(200, content=sse("ok")), config=Config(db_path=db_path, upstream_api_key="k"))
+    engine, win = _load_window(b)
+    assert win.property("sessionsOpen") is False
+    assert win.findChild(object, "newChatButton") is not None and win.findChild(object, "drawerToggle") is not None
+    QMetaObject.invokeMethod(win, "toggleSessions")  # drawer button / Ctrl+H
+    assert win.property("sessionsOpen") is True
+    assert [s["sessionId"] for s in b.olderSessions] == ["ui-hot", "old-public"]
+    assert win.findChild(object, "olderToggle") is not None
+    # Opening a cold session pins the card and rebinds the session id.
+    assert b.openSession("old-public", "cold")
+    QCoreApplication.processEvents()
+    card = win.property("continuityCard").toVariant()
+    assert card and card["sessionId"] == "old-public"
+    assert win.findChild(object, "continuityCard") is not None
+    assert b.sessionId == "old-public"
+    # The header New chat button routes to the same path as /new and Ctrl+L.
+    button = win.findChild(object, "newChatButton")
+    QMetaObject.invokeMethod(button, "clicked")
+    QCoreApplication.processEvents()
+    assert b.sessionId != "old-public" and win.property("continuityCard") is None
+    QMetaObject.invokeMethod(win, "toggleSessions")
+    assert win.property("sessionsOpen") is False
+    b.shutdown()
