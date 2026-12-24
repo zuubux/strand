@@ -10,3 +10,5 @@ TelemetryTab 1.0 TelemetryTab.qml
 WelcomeWizard 1.0 WelcomeWizard.qml
 SettingsModal 1.0 SettingsModal.qml
 CalibrationTab 1.0 CalibrationTab.qml
+SessionDrawer 1.0 SessionDrawer.qml
+ContinuityCard 1.0 ContinuityCard.qml
